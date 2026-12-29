@@ -74,6 +74,7 @@ def test_mvp_upload_ingest_ask_cite_abstain_and_delete(
 
     try:
         with TestClient(app) as client:
+            worker.ensure_lease_schema()
             upload = client.post(
                 "/documents",
                 files={"file": (file_name, content, "text/plain")},
@@ -91,7 +92,6 @@ def test_mvp_upload_ingest_ask_cite_abstain_and_delete(
             worker.process(
                 {"id": job[0], "file_name": job[1], "content": job[2]}
             )
-            worker.set_status(job[0], "done")
 
             with test_pool.connection() as connection:
                 document = connection.execute(
