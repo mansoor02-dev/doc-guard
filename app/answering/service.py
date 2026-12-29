@@ -9,9 +9,10 @@ from app.config import settings
 from app.llm.client import (
     Generation,
     LLMInvalidResponseError,
+    LLMProvider,
     Provider,
-    generate,
 )
+from app.llm.factory import create_provider
 from app.retrieval import Passage, RetrievalMethod, search
 
 
@@ -115,10 +116,10 @@ def answer_question(
             completion_tokens=0,
         )
 
-    generation: Generation = generate(
+    llm_provider: LLMProvider = create_provider(selected_provider)
+    generation: Generation = llm_provider.generate(
         SYSTEM_PROMPT,
         _user_prompt(question, passages),
-        selected_provider,
     )
     answer = _validate_answer(generation.text, passages)
     passage_by_id = {passage.chunk_id: passage for passage in passages}

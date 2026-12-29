@@ -5,6 +5,7 @@ from typing import Literal
 from uuid import UUID
 
 from app import db
+from app.config import settings
 from app.ingestion import embed
 
 
@@ -75,6 +76,14 @@ def _vector_search(query: str, limit: int) -> list[Passage]:
     return _passages(rows)
 
 
+def _accepted_vector_results(passages: list[Passage]) -> list[Passage]:
+    return [
+        passage
+        for passage in passages
+        if passage.score >= settings.vector_min_similarity
+    ]
+
+
 def _reciprocal_rank_fusion(
     result_sets: list[list[Passage]],
     limit: int,
@@ -112,10 +121,12 @@ def search(
     if method == "keyword":
         return _keyword_search(normalized_query, limit)
     if method == "vector":
-        return _vector_search(normalized_query, limit)
+        return _accepted_vector_results(_vector_search(normalized_query, limit))
     if method == "hybrid":
         keyword_results = _keyword_search(normalized_query, limit)
-        vector_results = _vector_search(normalized_query, limit)
+        vector_results = _accepted_vector_results(
+            _vector_search(normalized_query, limit)
+        )
         return _reciprocal_rank_fusion(
             [keyword_results, vector_results],
             limit,

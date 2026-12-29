@@ -1,3 +1,4 @@
+import json
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -80,30 +81,36 @@ def delete_document(document_id: UUID) -> Response:
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-def _get_job_state(job_id: UUID) -> tuple[str | None, str] | None:
+def _get_job_state(job_id: UUID) -> tuple[str | None, str, str | None] | None:
     with db.pool.connection() as connection:
         return connection.execute(
-            "SELECT stage, status FROM jobs WHERE id = %s",
+            "SELECT stage, status, error FROM jobs WHERE id = %s",
             (job_id,),
         ).fetchone()
 
 
 def _job_stage_events(
     job_id: UUID,
-    initial_state: tuple[str | None, str],
+    initial_state: tuple[str | None, str, str | None],
 ) -> Iterator[str]:
-    state: tuple[str | None, str] | None = initial_state
+    state: tuple[str | None, str, str | None] | None = initial_state
     last_stage: str | None = None
     has_emitted_stage = False
 
     while state is not None:
-        stage, job_status = state
+        stage, job_status, error = state
         if not has_emitted_stage or stage != last_stage:
             yield f"data: {stage or ''}\n\n"
             last_stage = stage
             has_emitted_stage = True
 
         if job_status in {"done", "failed"}:
+            if job_status == "failed":
+                payload = json.dumps(
+                    {"error": error or "Document ingestion failed."},
+                    ensure_ascii=False,
+                )
+                yield f"event: ingestion-error\ndata: {payload}\n\n"
             return
 
         time.sleep(POLL_INTERVAL_SECONDS)
