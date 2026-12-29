@@ -127,17 +127,27 @@ def test_job_events_exposes_persisted_worker_failure(
     monkeypatch.setattr(worker, "pool", test_pool)
     try:
         with connect(settings.database_url) as connection:
+            connection.execute(
+                "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS lease_token UUID"
+            )
             job_id = connection.execute(
                 """
                 INSERT INTO jobs (file_name, content, status, stage)
-                VALUES (%s, %s, 'running', 'parsing')
+                VALUES (%s, %s, 'queued', 'queued')
                 RETURNING id
                 """,
                 ("failed-job-test.txt", b""),
             ).fetchone()[0]
 
         with TestClient(app) as client:
-            worker.set_status(job_id, "failed", "Document contains no text.")
+            job = worker._claim_job(job_id)
+            assert job is not None
+            worker.set_status(
+                job_id,
+                "failed",
+                "Document contains no text.",
+                job["lease_token"],
+            )
             response = client.get(f"/jobs/{job_id}/events")
 
         assert response.status_code == 200

@@ -6,11 +6,14 @@ CREATE TABLE jobs(
     attempts INT DEFAULT 0 NOT NULL,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP, 
     locked_at TIMESTAMPTZ,
+    lease_token UUID,
     file_name TEXT NOT NULL,
     content BYTEA NOT NULL,
     stage TEXT DEFAULT 'queued',
     error TEXT
 );
+
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS lease_token UUID;
 
 CREATE TABLE documents(
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(), 
