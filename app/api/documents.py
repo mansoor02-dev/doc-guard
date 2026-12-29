@@ -5,7 +5,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, File, HTTPException, UploadFile, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
 from app import db
 
@@ -36,6 +36,48 @@ def upload_document(file: Annotated[UploadFile, File()]) -> dict[str, str]:
         ).fetchone()
 
     return {"job_id": str(row[0])}
+
+
+@router.get("/documents")
+def list_documents() -> list[dict[str, str | int | None]]:
+    with db.pool.connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT id, name, version, content_hash
+            FROM documents
+            ORDER BY id
+            """
+        ).fetchall()
+
+    return [
+        {
+            "id": str(row[0]),
+            "name": row[1],
+            "version": row[2],
+            "content_hash": row[3],
+        }
+        for row in rows
+    ]
+
+
+@router.delete(
+    "/documents/{document_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def delete_document(document_id: UUID) -> Response:
+    with db.pool.connection() as connection:
+        row = connection.execute(
+            "DELETE FROM documents WHERE id = %s RETURNING id",
+            (document_id,),
+        ).fetchone()
+
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found",
+        )
+
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 def _get_job_state(job_id: UUID) -> tuple[str | None, str] | None:
