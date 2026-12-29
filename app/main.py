@@ -1,0 +1,19 @@
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from app import db
+from app.api.documents import router as documents_router
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+    db.pool.open()
+    try:
+        yield
+    finally:
+        db.pool.close()
+
+app = FastAPI(lifespan=lifespan)
+app.include_router(documents_router)
