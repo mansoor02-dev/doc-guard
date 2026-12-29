@@ -76,6 +76,29 @@ question has retrieved evidence; questions with no matching evidence are
 answered with a fixed abstention. See [docs/design_note.md](docs/design_note.md)
 for implementation trade-offs.
 
+## Current MVP behavior
+
+- Accepts PDF, Markdown, and TXT uploads as background jobs. PDF page numbers
+  are preserved; Markdown and TXT are treated as page 1.
+- Stores document metadata and searchable chunks in PostgreSQL with pgvector.
+  Uploading the same filename and content reuses the existing document;
+  uploading changed content under that filename replaces its chunks and
+  increments its version.
+- Streams job stages through Server-Sent Events (SSE), including a readable
+  error event when ingestion fails.
+- Supports PostgreSQL keyword, pgvector cosine-similarity, and hybrid
+  reciprocal-rank-fusion retrieval. Vector candidates below
+  `VECTOR_MIN_SIMILARITY` are rejected before hybrid fusion; the default
+  threshold is provisional and should not be treated as a calibrated
+  relevance guarantee.
+- Returns validated citations with document, version, page, and passage
+  details. It abstains without calling the LLM when retrieval returns no
+  acceptable evidence.
+- Supports Gemini and OpenRouter through the configured provider clients.
+
+Scanned-image OCR is not supported. The first document processed may take
+longer while the worker downloads and loads the local embedding model.
+
 ## Quick start
 
 Requirements: Python 3.13 or newer, [uv](https://docs.astral.sh/uv/), and
@@ -118,62 +141,101 @@ Docker Compose.
    `http://localhost:8000/docs`.
 
 The worker downloads/loads the local embedding model when it first processes a
-document. Stop the services with `Ctrl+C` or `docker compose down`.
+document. Keep this terminal open while using the API from a second PowerShell
+terminal. Stop the services with `Ctrl+C` or `docker compose down`.
 
-## How to use
+## Live demo (PowerShell)
 
-The following examples use `curl.exe`, which is available in current Windows
-versions. Replace the sample filenames and IDs with your own.
+Before starting, configure a valid `GEMINI_API_KEY` (the default provider) or
+set `LLM_PROVIDER=openrouter` and configure `OPENROUTER_API_KEY` in `.env`.
+The upload and retrieval steps do not need an LLM key, but answering a question
+with evidence does. These commands use `curl.exe`, available on current Windows
+versions, and the bundled travel-policy sample.
 
-### 1. Upload a document
+### 1. Upload and get a job ID
 
-Only `.pdf`, `.md`, and `.txt` files are accepted. Uploads are queued and return
-immediately with a `job_id`:
-
-```powershell
-curl.exe -sS -F "file=@.\eval\corpus\travel_policy.md" http://localhost:8000/documents
-```
-
-### 2. Follow ingestion progress
-
-Use the returned job ID to receive Server-Sent Events as the worker changes the
-job stage. The stream ends when the job is done or has failed. Existing stage
-messages remain `data:` events; a failed job also emits an `ingestion-error`
-event with a JSON `error` message:
+Use a unique uploaded filename so the demo won't overwrite an existing
+`travel_policy.md` document in your database:
 
 ```powershell
-curl.exe -N "http://localhost:8000/jobs/<job_id>/events"
+$demoName = "travel-policy-demo-$([guid]::NewGuid().ToString('N')).md"
+$upload = curl.exe -sS -F "file=@.\eval\corpus\travel_policy.md;filename=$demoName" http://localhost:8000/documents
+$upload
+$jobId = ($upload | ConvertFrom-Json).job_id
+$jobId
 ```
 
-### 3. List indexed documents
+Uploads of `.pdf`, `.md`, and `.txt` return immediately with a `job_id`. The
+worker extracts text, chunks it, generates local embeddings, and stores the
+document and chunks in PostgreSQL.
+
+### 2. Watch ingestion progress
 
 ```powershell
-curl.exe -sS http://localhost:8000/documents
+curl.exe -N "http://localhost:8000/jobs/$jobId/events"
 ```
 
-### 4. Ask a question
+The SSE stream emits `data:` events as the job changes stage and ends when the
+job finishes. If ingestion fails, it also emits an `ingestion-error` event with
+a JSON `error` message. On a first run, embedding-model download can make this
+step take longer; worker activity is also visible with
+`docker compose logs -f worker`.
 
-Choose `gemini` or `openrouter` per request; if omitted, the configured
-`LLM_PROVIDER` is used. Retrieval can be `keyword`, `vector`, or `hybrid`
-(default). `top_k` is optional and ranges from 1 to 20.
+### 3. Confirm the document is indexed
+
+```powershell
+curl.exe -sS http://localhost:8000/documents | ConvertFrom-Json | ConvertTo-Json -Depth 4
+```
+
+Find the entry whose `name` matches `$demoName`; note its `id` and `version`.
+
+### 4. Ask an answerable question
+
+This asks about a fact in the uploaded sample. The configured provider is used
+when `provider` is omitted, and `hybrid` is the default retrieval method:
 
 ```powershell
 curl.exe -sS -X POST http://localhost:8000/ask `
   -H "Content-Type: application/json" `
-  -d '{"question":"What is the annual travel budget?","provider":"gemini","retrieval":"hybrid","top_k":5}'
+  -d '{"question":"What is the general daily meal limit for approved business travel?","retrieval":"hybrid","top_k":5}'
 ```
 
-The response contains the answer, cited passages (including document name,
-version, and page), conflict/abstention flags, selected provider and retrieval
-method, and token usage.
+The response should answer that the limit is $60 per day and include a citation
+to `$demoName`, version 1, page 1. The response includes the cited passage,
+conflict and abstention flags, provider and retrieval method, and token usage.
 
-### 5. Delete a document
+### 5. Confirm abstention for an unrelated question
 
-Deleting a document also deletes its chunks:
+With no supporting passage, DocGuard returns its fixed abstention response,
+`"abstained": true`, and an empty `citations` list:
 
 ```powershell
-curl.exe -X DELETE "http://localhost:8000/documents/<document_id>"
+curl.exe -sS -X POST http://localhost:8000/ask `
+  -H "Content-Type: application/json" `
+  -d '{"question":"What hotel address does DocGuard have on Mars?","retrieval":"hybrid"}'
 ```
+
+### 6. Delete the demo document
+
+Resolve the unique document ID and delete it; deletion also removes its chunks:
+
+```powershell
+$demoDocument = (curl.exe -sS http://localhost:8000/documents | ConvertFrom-Json) |
+  Where-Object { $_.name -eq $demoName }
+$documentId = $demoDocument.id
+curl.exe -i -X DELETE "http://localhost:8000/documents/$documentId"
+```
+
+The delete request should return `204 No Content`. Check that the demo document
+is gone:
+
+```powershell
+(curl.exe -sS http://localhost:8000/documents | ConvertFrom-Json) |
+  Where-Object { $_.name -eq $demoName }
+```
+
+No output means the document is no longer listed. The interactive API reference
+at `http://localhost:8000/docs` also describes the available endpoints.
 
 ## Tests
 
