@@ -88,11 +88,12 @@ Docker Compose.
    ```
 
 2. Set `LLM_PROVIDER` to `gemini` or `openrouter` and provide the matching API
-   key in `.env`. Models are configured in the app:
+   key in `.env`. Set `GEMINI_MODEL` and `OPENROUTER_MODEL` to override the
+   defaults:
 
-   - Gemini: `gemini-2.5-flash` (`GEMINI_API_KEY`)
+   - Gemini: `gemini-2.5-flash` (`GEMINI_MODEL`, `GEMINI_API_KEY`)
    - OpenRouter: `perplexity/pplx-decider-flash-v1.3:free`
-     (`OPENROUTER_API_KEY`)
+     (`OPENROUTER_MODEL`, `OPENROUTER_API_KEY`)
 
    For Docker Compose, the API and worker receive the database URL for the
    Compose PostgreSQL service automatically.

@@ -37,28 +37,36 @@ def _passages() -> list[Passage]:
     ]
 
 
+def _patch_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    generation: Generation,
+) -> Mock:
+    provider = Mock()
+    provider.generate.return_value = generation
+    factory = Mock(return_value=provider)
+    monkeypatch.setattr(service, "create_provider", factory)
+    return factory
+
+
 def test_answer_validates_and_returns_only_retrieved_citations(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     passages = _passages()
     monkeypatch.setattr(service, "search", Mock(return_value=passages))
-    monkeypatch.setattr(
-        service,
-        "generate",
-        Mock(
-            return_value=Generation(
-                json.dumps(
-                    {
-                        "answer": "30 days",
-                        "citation_ids": [10],
-                        "conflict": False,
-                        "abstained": False,
-                    }
-                ),
-                "gemini",
-                20,
-                5,
-            )
+    provider_factory = _patch_provider(
+        monkeypatch,
+        Generation(
+            json.dumps(
+                {
+                    "answer": "30 days",
+                    "citation_ids": [10],
+                    "conflict": False,
+                    "abstained": False,
+                }
+            ),
+            "gemini",
+            20,
+            5,
         ),
     )
 
@@ -67,22 +75,20 @@ def test_answer_validates_and_returns_only_retrieved_citations(
     assert result.answer == "30 days"
     assert result.citations == passages
     assert (result.prompt_tokens, result.completion_tokens) == (20, 5)
+    provider_factory.assert_called_once_with("gemini")
 
 
 def test_answer_rejects_citation_outside_retrieved_passages(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(service, "search", Mock(return_value=_passages()))
-    monkeypatch.setattr(
-        service,
-        "generate",
-        Mock(
-            return_value=Generation(
-                '{"answer":"wrong","citation_ids":[999],"conflict":false,"abstained":false}',
-                "gemini",
-                1,
-                1,
-            )
+    _patch_provider(
+        monkeypatch,
+        Generation(
+            '{"answer":"wrong","citation_ids":[999],"conflict":false,"abstained":false}',
+            "gemini",
+            1,
+            1,
         ),
     )
 
@@ -105,16 +111,13 @@ def test_conflict_requires_citations_from_distinct_documents(
         )
     ]
     monkeypatch.setattr(service, "search", Mock(return_value=passages))
-    monkeypatch.setattr(
-        service,
-        "generate",
-        Mock(
-            return_value=Generation(
-                '{"answer":"Conflicting limits","citation_ids":[10],"conflict":true,"abstained":false}',
-                "gemini",
-                1,
-                1,
-            )
+    _patch_provider(
+        monkeypatch,
+        Generation(
+            '{"answer":"Conflicting limits","citation_ids":[10],"conflict":true,"abstained":false}',
+            "gemini",
+            1,
+            1,
         ),
     )
 
@@ -126,16 +129,20 @@ def test_answer_without_retrieval_abstains_without_calling_llm(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(service, "search", Mock(return_value=[]))
+    provider_factory = Mock(
+        side_effect=AssertionError("Provider should not be created without evidence")
+    )
     monkeypatch.setattr(
         service,
-        "generate",
-        Mock(side_effect=AssertionError("LLM should not be called without evidence")),
+        "create_provider",
+        provider_factory,
     )
 
     result = service.answer_question("unknown question")
 
     assert result.abstained
     assert not result.citations
+    provider_factory.assert_not_called()
 
 
 def test_answer_abstains_when_retrieval_rejects_all_evidence(
@@ -149,10 +156,13 @@ def test_answer_abstains_when_retrieval_rejects_all_evidence(
         "_vector_search",
         lambda _query, _limit: [unrelated],
     )
+    provider_factory = Mock(
+        side_effect=AssertionError("Provider should not receive rejected evidence")
+    )
     monkeypatch.setattr(
         service,
-        "generate",
-        Mock(side_effect=AssertionError("LLM must not receive rejected evidence")),
+        "create_provider",
+        provider_factory,
     )
 
     result = service.answer_question("an unrelated question", provider="gemini")
@@ -161,6 +171,7 @@ def test_answer_abstains_when_retrieval_rejects_all_evidence(
     assert result.abstained
     assert result.citations == []
     assert result.retrieved == []
+    provider_factory.assert_not_called()
 
 
 class FakePool:

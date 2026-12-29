@@ -3,8 +3,12 @@ from urllib.error import HTTPError
 
 import pytest
 
-from app.config import settings
-from app.llm import client
+from app.config import Settings, settings
+from app.llm import client, factory as factory_module
+from app.llm.client import LLMError, LLMRateLimitError
+from app.llm.factory import create_provider
+from app.llm.gemini import GeminiProvider
+from app.llm.openrouter import OpenRouterProvider
 
 
 class FakeResponse:
@@ -21,14 +25,19 @@ class FakeResponse:
         return json.dumps(self.payload).encode("utf-8")
 
 
-def test_gemini_uses_selected_free_model_and_json_response(
+def test_gemini_provider_uses_configured_model_json_and_header_auth(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(settings, "gemini_api_key", "test-key")
+    monkeypatch.setattr(settings, "gemini_model", "gemini-test-model")
+    assert "test-key" not in repr(settings)
     request_data: dict[str, object] = {}
 
     def fake_urlopen(request, timeout):
         request_data["url"] = request.full_url
+        request_data["headers"] = {
+            key.lower(): value for key, value in request.headers.items()
+        }
         request_data["body"] = json.loads(request.data)
         request_data["timeout"] = timeout
         return FakeResponse(
@@ -45,9 +54,16 @@ def test_gemini_uses_selected_free_model_and_json_response(
 
     monkeypatch.setattr(client, "urlopen", fake_urlopen)
 
-    result = client.generate("system", "question", "gemini")
+    provider = create_provider("gemini")
+    assert isinstance(provider, GeminiProvider)
+    result = provider.generate("system", "question")
 
-    assert "gemini-2.5-flash:generateContent" in request_data["url"]
+    assert request_data["url"] == (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        "gemini-test-model:generateContent"
+    )
+    assert "test-key" not in request_data["url"]
+    assert request_data["headers"]["x-goog-api-key"] == "test-key"
     assert request_data["body"]["generationConfig"]["responseMimeType"] == "application/json"
     assert request_data["timeout"] == client.REQUEST_TIMEOUT_SECONDS
     assert (result.text, result.prompt_tokens, result.completion_tokens) == (
@@ -57,17 +73,20 @@ def test_gemini_uses_selected_free_model_and_json_response(
     )
 
 
-def test_openrouter_uses_selected_free_model(
+def test_openrouter_provider_uses_configured_model_and_hides_api_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(settings, "openrouter_api_key", "test-key")
+    monkeypatch.setattr(settings, "openrouter_model", "test/openrouter-model")
     request_data: dict[str, object] = {}
 
     def fake_urlopen(request, timeout):
         request_data["url"] = request.full_url
-        request_data["timeout"] = timeout
-        request_data["headers"] = request.headers
+        request_data["headers"] = {
+            key.lower(): value for key, value in request.headers.items()
+        }
         request_data["body"] = json.loads(request.data)
+        request_data["timeout"] = timeout
         return FakeResponse(
             {
                 "choices": [{"message": {"content": '{"answer":"ok"}'}}],
@@ -77,12 +96,15 @@ def test_openrouter_uses_selected_free_model(
 
     monkeypatch.setattr(client, "urlopen", fake_urlopen)
 
-    result = client.generate("system", "question", "openrouter")
+    provider = create_provider("openrouter")
+    assert isinstance(provider, OpenRouterProvider)
+    result = provider.generate("system", "question")
 
     assert request_data["url"] == "https://openrouter.ai/api/v1/chat/completions"
-    assert request_data["headers"]["Authorization"] == "Bearer test-key"
-    assert request_data["body"]["model"] == client.OPENROUTER_MODEL
-    assert client.OPENROUTER_MODEL.endswith(":free")
+    assert "test-key" not in request_data["url"]
+    assert request_data["headers"]["authorization"] == "Bearer test-key"
+    assert request_data["body"]["model"] == "test/openrouter-model"
+    assert repr(provider).find("test-key") == -1
     assert (result.provider, result.prompt_tokens, result.completion_tokens) == (
         "openrouter",
         5,
@@ -90,17 +112,46 @@ def test_openrouter_uses_selected_free_model(
     )
 
 
-def test_rate_limit_is_reported_as_a_provider_error(
+def test_provider_factory_uses_environment_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://localhost/test")
+    monkeypatch.setenv("LLM_PROVIDER", "openrouter")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    monkeypatch.setenv("OPENROUTER_MODEL", "env/openrouter-model")
+    config = Settings(_env_file=None)
+    monkeypatch.setattr(factory_module, "settings", config)
+
+    provider = factory_module.create_provider()
+
+    assert isinstance(provider, OpenRouterProvider)
+    assert provider.model == "env/openrouter-model"
+
+
+def test_provider_factory_requires_configured_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "gemini_api_key", None)
+
+    with pytest.raises(LLMError, match="GEMINI_API_KEY is required") as error:
+        create_provider("gemini")
+
+    assert "test-key" not in str(error.value)
+
+
+def test_rate_limit_error_does_not_expose_api_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(settings, "gemini_api_key", "test-key")
 
     def rate_limited(request, timeout):
-        assert request.full_url.endswith(":generateContent?key=test-key")
+        assert "test-key" not in request.full_url
         assert timeout == client.REQUEST_TIMEOUT_SECONDS
-        raise HTTPError("https://example.test", 429, "too many requests", {}, None)
+        raise HTTPError(request.full_url, 429, "too many requests", {}, None)
 
     monkeypatch.setattr(client, "urlopen", rate_limited)
 
-    with pytest.raises(client.LLMRateLimitError):
-        client.generate("system", "question", "gemini")
+    with pytest.raises(LLMRateLimitError) as error:
+        create_provider("gemini").generate("system", "question")
+
+    assert "test-key" not in str(error.value)

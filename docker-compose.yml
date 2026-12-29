@@ -22,6 +22,8 @@ services:
       LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-perplexity/pplx-decider-flash-v1.3:free}
       VECTOR_MIN_SIMILARITY: ${VECTOR_MIN_SIMILARITY:-0.35}
     ports:
       - "8000:8000"
