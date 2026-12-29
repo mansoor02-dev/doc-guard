@@ -22,6 +22,7 @@ services:
       LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      VECTOR_MIN_SIMILARITY: ${VECTOR_MIN_SIMILARITY:-0.35}
     ports:
       - "8000:8000"
     depends_on:

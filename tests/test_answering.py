@@ -1,4 +1,6 @@
 import json
+from dataclasses import replace
+from importlib import import_module
 from unittest.mock import Mock
 from uuid import UUID
 
@@ -16,6 +18,9 @@ from app.llm.client import (
 )
 from app.main import app
 from app.retrieval import Passage
+
+
+search_module = import_module("app.retrieval.search")
 
 
 def _passages() -> list[Passage]:
@@ -131,6 +136,31 @@ def test_answer_without_retrieval_abstains_without_calling_llm(
 
     assert result.abstained
     assert not result.citations
+
+
+def test_answer_abstains_when_retrieval_rejects_all_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    unrelated = replace(_passages()[0], score=0.2)
+    monkeypatch.setattr(service.settings, "vector_min_similarity", 0.5, raising=False)
+    monkeypatch.setattr(search_module, "_keyword_search", lambda _query, _limit: [])
+    monkeypatch.setattr(
+        search_module,
+        "_vector_search",
+        lambda _query, _limit: [unrelated],
+    )
+    monkeypatch.setattr(
+        service,
+        "generate",
+        Mock(side_effect=AssertionError("LLM must not receive rejected evidence")),
+    )
+
+    result = service.answer_question("an unrelated question", provider="gemini")
+
+    assert result.answer == service.NO_ANSWER
+    assert result.abstained
+    assert result.citations == []
+    assert result.retrieved == []
 
 
 class FakePool:

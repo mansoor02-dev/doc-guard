@@ -97,6 +97,13 @@ Docker Compose.
    For Docker Compose, the API and worker receive the database URL for the
    Compose PostgreSQL service automatically.
 
+   `VECTOR_MIN_SIMILARITY` sets the minimum cosine similarity for accepting a
+   vector-retrieved passage (default `0.35`, valid range `-1` to `1`). It is
+   applied before hybrid rank fusion; keyword matches are not scored on this
+   scale. Treat the default as a starting point, not a calibrated relevance
+   guarantee. See [docs/design_note.md](docs/design_note.md) for calibration
+   guidance.
+
 3. Install the project dependencies and start the full stack:
 
    ```powershell
@@ -129,7 +136,9 @@ curl.exe -sS -F "file=@.\eval\corpus\travel_policy.md" http://localhost:8000/doc
 ### 2. Follow ingestion progress
 
 Use the returned job ID to receive Server-Sent Events as the worker changes the
-job stage. The stream ends when the job is done or has failed:
+job stage. The stream ends when the job is done or has failed. Existing stage
+messages remain `data:` events; a failed job also emits an `ingestion-error`
+event with a JSON `error` message:
 
 ```powershell
 curl.exe -N "http://localhost:8000/jobs/<job_id>/events"
