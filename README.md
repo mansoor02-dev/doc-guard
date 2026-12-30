@@ -154,6 +154,22 @@ The worker downloads/loads the local embedding model when it first processes a
 document. Keep this terminal open while using the API from a second PowerShell
 terminal. Stop the services with `Ctrl+C` or `docker compose down`.
 
+## Streamlit dashboard
+
+With the API and worker running as above, start the DocGuard dashboard in a
+separate terminal:
+
+```powershell
+uv sync --extra dashboard
+uv run streamlit run streamlit_app.py
+```
+
+The dashboard connects to `http://localhost:8000` by default. Set
+`DOCGUARD_API_URL` to use a different API URL. Upload PDF, Markdown, and TXT
+files, monitor ingestion, and ask questions with cited answers. The current
+`/ask` API searches across all indexed documents and does not provide
+document-specific filtering.
+
 ## Live demo (PowerShell)
 
 Before starting, configure a valid `GEMINI_API_KEY` (the default provider) or
