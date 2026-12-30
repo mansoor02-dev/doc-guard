@@ -12,3 +12,4 @@ wheels/
 .pytest_cache/
 
 project_doc/*
+project_doc
