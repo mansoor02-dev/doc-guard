@@ -154,13 +154,70 @@ The worker downloads/loads the local embedding model when it first processes a
 document. Keep this terminal open while using the API from a second PowerShell
 terminal. Stop the services with `Ctrl+C` or `docker compose down`.
 
+## Local development
+
+For host-based development, run only PostgreSQL in Docker and run FastAPI and
+the worker locally. This uses the same database schema and services as the
+full Compose workflow; Compose's API and worker continue using their existing
+`postgres:5432` connection inside Docker.
+
+To start the complete local setup from PowerShell, run:
+
+```powershell
+python docguard_local.py
+```
+
+The launcher creates `.env` from the example if needed, syncs dependencies,
+starts PostgreSQL, waits for it to be ready, and opens four terminal tabs or
+windows for PostgreSQL logs, FastAPI, the worker, and the Streamlit dashboard.
+Set an LLM API key in `.env` before asking questions. To start the services
+manually instead, use these steps:
+
+1. Copy the environment template and configure an LLM API key if you want to
+   test question answering:
+
+   ```powershell
+   Copy-Item .env.example .env
+   ```
+
+   The template sets `DATABASE_URL` to the host-mapped PostgreSQL port,
+   `localhost:5442`.
+
+2. Install dependencies and start PostgreSQL:
+
+   ```powershell
+   uv sync
+   docker compose up -d postgres
+   ```
+
+   On first startup, Compose initializes the database from `sql/schema.sql`.
+
+3. In a terminal, start the FastAPI development server:
+
+   ```powershell
+   uv run uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+   ```
+
+4. In a second terminal, start the existing background worker:
+
+   ```powershell
+   uv run python -m app.worker
+   ```
+
+   The API is available at `http://localhost:8000` and its interactive docs at
+   `http://localhost:8000/docs`. Stop the local processes with `Ctrl+C`; stop
+   PostgreSQL with `docker compose stop postgres`.
+
+The full containerized workflow remains available with `docker compose up
+--build`.
+
 ## Streamlit dashboard
 
 With the API and worker running as above, start the DocGuard dashboard in a
 separate terminal:
 
 ```powershell
-uv sync --extra dashboard
+uv sync
 uv run streamlit run streamlit_app.py
 ```
 
