@@ -212,9 +212,16 @@ def main() -> None:
         )
         st.divider()
         st.subheader("Documents")
-        upload_feedback = st.session_state.pop("upload_feedback", None)
-        if upload_feedback:
-            st.success(upload_feedback)
+        upload_feedback = st.session_state.get("upload_feedback", [])
+        if isinstance(upload_feedback, str):
+            upload_feedback = [{"type": "success", "message": upload_feedback}]
+        for feedback in upload_feedback:
+            if feedback["type"] == "error":
+                st.error(feedback["message"])
+            elif feedback["type"] == "info":
+                st.info(feedback["message"])
+            else:
+                st.success(feedback["message"])
         delete_feedback = st.session_state.pop("delete_feedback", None)
         if delete_feedback:
             feedback_type, feedback_message = delete_feedback
@@ -295,71 +302,180 @@ def main() -> None:
         st.divider()
         st.caption("Upload a document")
         uploaded_file = st.file_uploader(
-            "Choose a PDF, Markdown, or TXT file",
+            "Choose PDF, Markdown, or TXT files",
             type=["pdf", "md", "txt"],
             label_visibility="collapsed",
             key=f"upload_{st.session_state.upload_key}",
+            accept_multiple_files=True,
         )
         if st.button("Upload document +", use_container_width=True, type="primary"):
-            if uploaded_file is None:
-                st.warning("Choose a PDF, Markdown, or TXT file first.")
+            if not uploaded_file:
+                st.warning("Choose at least one PDF, Markdown, or TXT file first.")
             else:
-                progress = st.progress(0, text="Sending document to DocGuard…")
+                uploads = [
+                    {
+                        "file": file,
+                        "content": file.getvalue(),
+                        "progress": st.progress(0, text=f"{file.name}: Waiting to submit"),
+                        "job_id": None,
+                        "error": None,
+                        "skipped": False,
+                        "completed": False,
+                    }
+                    for file in uploaded_file
+                ]
                 try:
                     documents_before_upload = list_documents()
-                    previous_document = next(
-                        (
-                            document
-                            for document in documents_before_upload
-                            if document["name"] == uploaded_file.name
-                        ),
-                        None,
-                    )
-                    job_id = upload_document(uploaded_file.name, uploaded_file.getvalue())
+                    baseline_error = None
+                except ApiError as error:
+                    documents_before_upload = None
+                    baseline_error = error
+
+                seen_contents: set[bytes] = set()
+                for upload in uploads:
+                    if upload["content"] in seen_contents:
+                        upload["skipped"] = True
+                        upload["progress"].progress(
+                            100,
+                            text=f'{upload["file"].name}: Skipped: identical content',
+                        )
+                        continue
+                    seen_contents.add(upload["content"])
+                    try:
+                        upload["job_id"] = upload_document(
+                            upload["file"].name,
+                            upload["content"],
+                        )
+                        upload["progress"].progress(
+                            5,
+                            text=f'{upload["file"].name}: Queued for processing',
+                        )
+                    except ApiError as error:
+                        upload["error"] = str(error)
+                        upload["progress"].progress(
+                            100,
+                            text=f'{upload["file"].name}: Upload failed',
+                        )
+
+                for upload in uploads:
+                    if upload["skipped"] or upload["error"]:
+                        continue
                     last_stage = ""
                     percentage = 0
-                    completed = False
-                    for event, data in ingestion_events(job_id):
-                        if event == "ingestion-error":
-                            try:
-                                detail = json.loads(data or "{}").get("error", "Ingestion failed.")
-                            except json.JSONDecodeError:
-                                detail = "Ingestion failed."
-                            raise ApiError(str(detail))
-                        if data and data != last_stage:
-                            last_stage = data
-                            label, percentage = STAGES.get(
-                                data,
-                                (data.replace("_", " ").capitalize(), min(percentage + 5, 95)),
+                    try:
+                        for event, data in ingestion_events(upload["job_id"]):
+                            if event == "ingestion-error":
+                                try:
+                                    payload = json.loads(data or "{}")
+                                    detail = (
+                                        payload.get("error", "Ingestion failed.")
+                                        if isinstance(payload, dict)
+                                        else "Ingestion failed."
+                                    )
+                                except json.JSONDecodeError:
+                                    detail = "Ingestion failed."
+                                raise ApiError(str(detail))
+                            if data and data != last_stage:
+                                last_stage = data
+                                label, percentage = STAGES.get(
+                                    data,
+                                    (
+                                        data.replace("_", " ").capitalize(),
+                                        min(percentage + 5, 95),
+                                    ),
+                                )
+                                upload["progress"].progress(
+                                    percentage,
+                                    text=f'{upload["file"].name}: {label}',
+                                )
+                                upload["completed"] = data == "done"
+                        if not upload["completed"]:
+                            raise ApiError(
+                                "The upload progress stream ended before processing completed."
                             )
-                            progress.progress(percentage, text=label)
-                            completed = data == "done"
-                    if not completed:
-                        raise ApiError("The upload progress stream ended before processing completed.")
+                    except ApiError as error:
+                        upload["error"] = str(error)
+                        upload["progress"].progress(
+                            100,
+                            text=f'{upload["file"].name}: Processing failed',
+                        )
+
+                try:
                     documents_after_upload = list_documents()
-                    uploaded_document = next(
-                        (
-                            document
-                            for document in documents_after_upload
-                            if document["name"] == uploaded_file.name
-                        ),
-                        None,
-                    )
-                    if uploaded_document is None:
-                        raise ApiError("The processed document was not found in the document list.")
-                    progress.progress(100, text="Document is ready.")
-                    if previous_document is None:
-                        feedback = f"Added as v{uploaded_document['version']}"
-                    elif uploaded_document["version"] == previous_document["version"]:
-                        feedback = f"No changes, still v{uploaded_document['version']}"
-                    else:
-                        feedback = f"Updated to v{uploaded_document['version']}"
-                    st.session_state.upload_feedback = feedback
-                    st.session_state.upload_key += 1
-                    st.rerun()
                 except ApiError as error:
-                    progress.empty()
-                    st.error(f"Could not process {uploaded_file.name}: {error}")
+                    documents_after_upload = None
+                    after_upload_error = error
+                else:
+                    after_upload_error = None
+
+                feedback = []
+                for upload in uploads:
+                    name = upload["file"].name
+                    if upload["skipped"]:
+                        feedback.append(
+                            {"type": "info", "message": f"{name}: Skipped: identical content"}
+                        )
+                    elif upload["error"]:
+                        feedback.append(
+                            {"type": "error", "message": f"{name}: {upload['error']}"}
+                        )
+                    elif baseline_error or after_upload_error:
+                        error = baseline_error or after_upload_error
+                        feedback.append(
+                            {
+                                "type": "error",
+                                "message": f"{name}: Could not compare document versions: {error}",
+                            }
+                        )
+                    else:
+                        previous_document = next(
+                            (
+                                document
+                                for document in documents_before_upload
+                                if document["name"] == name
+                            ),
+                            None,
+                        )
+                        uploaded_document = next(
+                            (
+                                document
+                                for document in documents_after_upload
+                                if document["name"] == name
+                            ),
+                            None,
+                        )
+                        if uploaded_document is None:
+                            feedback.append(
+                                {
+                                    "type": "error",
+                                    "message": f"{name}: Processed document was not found in the document list.",
+                                }
+                            )
+                        elif previous_document is None:
+                            feedback.append(
+                                {
+                                    "type": "success",
+                                    "message": f"{name}: Added as v{uploaded_document['version']}",
+                                }
+                            )
+                        elif uploaded_document["version"] == previous_document["version"]:
+                            feedback.append(
+                                {
+                                    "type": "info",
+                                    "message": f"{name}: No changes, still v{uploaded_document['version']}",
+                                }
+                            )
+                        else:
+                            feedback.append(
+                                {
+                                    "type": "success",
+                                    "message": f"{name}: Updated to v{uploaded_document['version']}",
+                                }
+                            )
+
+                st.session_state.upload_feedback = feedback
+                st.session_state.upload_key += 1
+                st.rerun()
 
     st.markdown('<div class="eyebrow">Grounded answers from your files</div>', unsafe_allow_html=True)
     st.markdown('<h1 class="hero-title">DocGuard</h1>', unsafe_allow_html=True)
