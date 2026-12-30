@@ -212,6 +212,9 @@ def main() -> None:
         )
         st.divider()
         st.subheader("Documents")
+        upload_feedback = st.session_state.pop("upload_feedback", None)
+        if upload_feedback:
+            st.success(upload_feedback)
         delete_feedback = st.session_state.pop("delete_feedback", None)
         if delete_feedback:
             feedback_type, feedback_message = delete_feedback
@@ -303,6 +306,15 @@ def main() -> None:
             else:
                 progress = st.progress(0, text="Sending document to DocGuard…")
                 try:
+                    documents_before_upload = list_documents()
+                    previous_document = next(
+                        (
+                            document
+                            for document in documents_before_upload
+                            if document["name"] == uploaded_file.name
+                        ),
+                        None,
+                    )
                     job_id = upload_document(uploaded_file.name, uploaded_file.getvalue())
                     last_stage = ""
                     percentage = 0
@@ -324,8 +336,25 @@ def main() -> None:
                             completed = data == "done"
                     if not completed:
                         raise ApiError("The upload progress stream ended before processing completed.")
+                    documents_after_upload = list_documents()
+                    uploaded_document = next(
+                        (
+                            document
+                            for document in documents_after_upload
+                            if document["name"] == uploaded_file.name
+                        ),
+                        None,
+                    )
+                    if uploaded_document is None:
+                        raise ApiError("The processed document was not found in the document list.")
                     progress.progress(100, text="Document is ready.")
-                    st.success(f"{uploaded_file.name} was processed successfully.")
+                    if previous_document is None:
+                        feedback = f"Added as v{uploaded_document['version']}"
+                    elif uploaded_document["version"] == previous_document["version"]:
+                        feedback = f"No changes, still v{uploaded_document['version']}"
+                    else:
+                        feedback = f"Updated to v{uploaded_document['version']}"
+                    st.session_state.upload_feedback = feedback
                     st.session_state.upload_key += 1
                     st.rerun()
                 except ApiError as error:
