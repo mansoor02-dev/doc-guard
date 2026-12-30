@@ -14,7 +14,7 @@ from app import db
 router = APIRouter()
 SUPPORTED_EXTENSIONS = {".pdf", ".md", ".txt"}
 POLL_INTERVAL_SECONDS = 1
-
+MAX_UPLOAD_SIZE_BYTES = 10 * 1024 * 1024
 
 @router.post("/documents", status_code=status.HTTP_202_ACCEPTED)
 def upload_document(file: Annotated[UploadFile, File()]) -> dict[str, str]:
@@ -26,6 +26,12 @@ def upload_document(file: Annotated[UploadFile, File()]) -> dict[str, str]:
         )
 
     content = file.file.read()
+    if len(content) > MAX_UPLOAD_SIZE_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="File size exceeds 10 MB",
+        )
+    
     with db.pool.connection() as connection:
         row = connection.execute(
             """
@@ -67,16 +73,26 @@ def list_documents() -> list[dict[str, str | int | None]]:
 )
 def delete_document(document_id: UUID) -> Response:
     with db.pool.connection() as connection:
-        row = connection.execute(
-            "DELETE FROM documents WHERE id = %s RETURNING id",
+        document = connection.execute(
+            "SELECT name FROM documents WHERE id = %s",
             (document_id,),
         ).fetchone()
 
-    if row is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Document not found",
-        )
+        if document is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Document not found",
+            )
+
+        with connection.transaction():
+            connection.execute(
+                "DELETE FROM jobs WHERE file_name = %s AND status = 'queued'",
+                (document[0],),
+            )
+            connection.execute(
+                "DELETE FROM documents WHERE id = %s",
+                (document_id,),
+            )
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 

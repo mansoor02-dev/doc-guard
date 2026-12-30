@@ -48,7 +48,11 @@ def _keyword_search(query: str, limit: int) -> list[Passage]:
             FROM chunks AS c
             JOIN documents AS d ON d.id = c.document_id
             CROSS JOIN (
-                SELECT websearch_to_tsquery('english', %s) AS query
+                SELECT replace(
+                    plainto_tsquery('english', %s)::text,
+                    ' & ',
+                    ' | '
+                )::tsquery AS query
             ) AS q
             WHERE c.tsv @@ q.query
             ORDER BY score DESC, c.id

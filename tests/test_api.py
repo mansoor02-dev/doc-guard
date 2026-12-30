@@ -1,0 +1,143 @@
+from contextlib import contextmanager
+from uuid import UUID
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import db
+from app.main import app
+
+
+JOB_ID = UUID("00000000-0000-0000-0000-000000000001")
+DOCUMENT_ID = UUID("00000000-0000-0000-0000-000000000002")
+
+
+class UploadConnection:
+    def __init__(self) -> None:
+        self.query = ""
+        self.parameters = ()
+
+    def execute(self, query: str, parameters: tuple) -> "UploadConnection":
+        self.query = query
+        self.parameters = parameters
+        return self
+
+    def fetchone(self) -> tuple[UUID]:
+        return (JOB_ID,)
+
+
+class FakePool:
+    def __init__(self) -> None:
+        self.connection_instance = UploadConnection()
+
+    def open(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    @contextmanager
+    def connection(self):
+        yield self.connection_instance
+
+
+def test_upload_returns_job_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    pool = FakePool()
+    monkeypatch.setattr(db, "pool", pool)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/documents",
+            files={"file": ("policy.txt", b"Retention is 30 days.")},
+        )
+
+    assert response.status_code == 202
+    assert response.json() == {"job_id": str(JOB_ID)}
+    assert pool.connection_instance.parameters == (
+        "policy.txt",
+        b"Retention is 30 days.",
+    )
+
+
+@pytest.mark.parametrize("filename", ["policy.docx", "policy.json", "policy.png"])
+def test_upload_rejects_wrong_file_type(
+    monkeypatch: pytest.MonkeyPatch,
+    filename: str,
+) -> None:
+    pool = FakePool()
+    monkeypatch.setattr(db, "pool", pool)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/documents",
+            files={"file": (filename, b"not supported")},
+        )
+
+    assert response.status_code == 415
+    assert pool.connection_instance.query == ""
+
+
+def test_upload_rejects_files_over_10_mb(monkeypatch: pytest.MonkeyPatch) -> None:
+    pool = FakePool()
+    monkeypatch.setattr(db, "pool", pool)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/documents",
+            files={"file": ("policy.txt", b"x" * (10 * 1024 * 1024 + 1))},
+        )
+
+    assert response.status_code == 413
+    assert pool.connection_instance.query == ""
+
+
+class DeleteConnection:
+    def __init__(self, found: bool) -> None:
+        self.found = found
+        self.queries: list[str] = []
+        self.parameters: list[tuple] = []
+
+    def execute(self, query: str, parameters: tuple) -> "DeleteConnection":
+        self.queries.append(query)
+        self.parameters.append(parameters)
+        return self
+
+    def fetchone(self) -> tuple[UUID] | None:
+        if "SELECT name" in self.queries[-1]:
+            return ("policy.txt",) if self.found else None
+        return None
+
+    def transaction(self):
+        return _NullContext()
+
+
+class _NullContext:
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *_args: object) -> None:
+        pass
+
+
+def test_delete_document(monkeypatch: pytest.MonkeyPatch) -> None:
+    pool = FakePool()
+    pool.connection_instance = DeleteConnection(True)
+    monkeypatch.setattr(db, "pool", pool)
+
+    with TestClient(app) as client:
+        response = client.delete(f"/documents/{DOCUMENT_ID}")
+
+    assert response.status_code == 204
+    assert any("DELETE FROM jobs" in query for query in pool.connection_instance.queries)
+    assert any("DELETE FROM documents" in query for query in pool.connection_instance.queries)
+
+
+def test_delete_unknown_document_returns_404(monkeypatch: pytest.MonkeyPatch) -> None:
+    pool = FakePool()
+    pool.connection_instance = DeleteConnection(False)
+    monkeypatch.setattr(db, "pool", pool)
+
+    with TestClient(app) as client:
+        response = client.delete(f"/documents/{DOCUMENT_ID}")
+
+    assert response.status_code == 404

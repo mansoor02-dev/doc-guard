@@ -10,7 +10,7 @@ from typing import Any
 
 from app.answering import answer_question
 from app.config import settings
-from app.llm.client import LLMError, Provider
+from app.llm.client import LLMError, LLMRateLimitError, Provider
 from app.worker import process, set_status
 from app.db import pool
 
@@ -19,6 +19,9 @@ ROOT = Path(__file__).resolve().parents[1]
 CORPUS_DIR = ROOT / "eval" / "corpus"
 QUESTIONS_FILE = ROOT / "eval" / "questions.jsonl"
 METHODS = ("keyword", "vector", "hybrid")
+QUESTION_INTERVAL_SECONDS = 7
+RATE_LIMIT_RETRY_SECONDS = 60
+MAX_RATE_LIMIT_RETRIES = 3
 
 
 def load_questions() -> list[dict[str, Any]]:
@@ -79,20 +82,33 @@ def _evaluate_question(
     method: str,
     provider: Provider,
 ) -> dict[str, Any]:
-    started = time.perf_counter()
-    try:
-        result = answer_question(
-            question["question"],
-            provider=provider,
-            retrieval_method=method,
-            top_k=5,
-        )
-    except LLMError as error:
-        result = None
-        error_text = str(error)
-    else:
-        error_text = ""
-    elapsed = time.perf_counter() - started
+    result = None
+    error_text = ""
+    elapsed = 0.0
+    retries = 0
+    while True:
+        started = time.perf_counter()
+        try:
+            result = answer_question(
+                question["question"],
+                provider=provider,
+                retrieval_method=method,
+                top_k=5,
+            )
+        except LLMRateLimitError as error:
+            elapsed += time.perf_counter() - started
+            if retries == MAX_RATE_LIMIT_RETRIES:
+                error_text = str(error)
+                break
+            retries += 1
+            time.sleep(RATE_LIMIT_RETRY_SECONDS)
+        except LLMError as error:
+            elapsed += time.perf_counter() - started
+            error_text = str(error)
+            break
+        else:
+            elapsed += time.perf_counter() - started
+            break
 
     retrieved_docs = (
         {passage.document_name for passage in result.retrieved}
@@ -183,8 +199,6 @@ def _metrics(records: list[dict[str, Any]]) -> dict[str, float]:
 
 
 def _failure_explanation(record: dict[str, Any]) -> str:
-    if record["error"]:
-        return f"Provider/evaluation error: {record['error']}."
     missing = set(record["expected_docs"]) - set(record["retrieved_docs"])
     if missing:
         return f"Expected source(s) missed in top five: {', '.join(sorted(missing))}."
@@ -227,16 +241,34 @@ def build_report(
         )
     lines.extend(["", f"Selected method by measured scores: **{best_method}**.", ""])
 
+    errored = [
+        (method, record)
+        for method, method_records in results.items()
+        for record in method_records
+        if record["error"]
+    ]
+    lines.extend(["## Errored questions", ""])
+    if errored:
+        for method, record in errored:
+            lines.append(
+                f"- **{record['question_id']}** ({method}): "
+                f"{record['error']}"
+            )
+    else:
+        lines.append("None.")
+    lines.append("")
+
     records = results[best_method]
+    eligible_records = [record for record in records if not record["error"]]
     failures = [
         record
-        for record in records
+        for record in eligible_records
         if not record["citation_correct"] or not record["hit"]
     ]
     if len(failures) < 5:
         failures.extend(
             record
-            for record in records
+            for record in eligible_records
             if record not in failures
         )
     lines.extend(["## Five cases to inspect", ""])
@@ -256,13 +288,18 @@ def run(provider: Provider) -> str:
     pool.open()
     try:
         index_corpus()
-        results = {
-            method: [
-                _evaluate_question(question, method, provider)
-                for question in questions
-            ]
-            for method in METHODS
+        results: dict[str, list[dict[str, Any]]] = {
+            method: [] for method in METHODS
         }
+        has_evaluated_question = False
+        for method in METHODS:
+            for question in questions:
+                if has_evaluated_question:
+                    time.sleep(QUESTION_INTERVAL_SECONDS)
+                results[method].append(
+                    _evaluate_question(question, method, provider)
+                )
+                has_evaluated_question = True
     finally:
         pool.close()
     return build_report(results, provider)
