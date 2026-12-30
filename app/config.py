@@ -12,7 +12,7 @@ class Settings(BaseSettings):
     openrouter_api_key: str | None = Field(default=None, repr=False)
     gemini_model: str = Field(default="gemini-2.5-flash", min_length=1)
     openrouter_model: str = Field(
-        default="perplexity/pplx-decider-flash-v1.3:free",
+        default="google/gemma-4-31b-it:free",
         min_length=1,
     )
     vector_min_similarity: float = Field(default=0.35, ge=-1.0, le=1.0)
