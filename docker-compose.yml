@@ -63,6 +63,16 @@ services:
     init: true
     restart: unless-stopped
     stop_grace_period: 15s
+  ui:
+    image: docguard:local
+    command: ["streamlit", "run", "streamlit_app.py", "--server.address=0.0.0.0", "--server.port=8501", "--server.headless=true"]
+    environment:
+      DOCGUARD_API_URL: http://api:8000
+    ports:
+      - "8501:8501"
+    depends_on:
+      - api
+    restart: unless-stopped
 
 volumes:
   hfcache:

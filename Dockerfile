@@ -49,6 +49,7 @@ COPY --from=builder /app/.venv /app/.venv
 COPY --from=builder /app/app ./app
 COPY --from=builder /app/sql ./sql
 COPY --from=builder /app/eval ./eval
+COPY streamlit_app.py ./
 
 EXPOSE 8000
 
