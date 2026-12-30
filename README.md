@@ -5,6 +5,43 @@ files up to 10 MB, ingests them in a background worker, and answers questions
 with citations from retrieved passages. PostgreSQL and pgvector store jobs,
 documents, chunks, and embeddings.
 
+## Architecture
+
+```mermaid
+flowchart LR
+    User --> UI[Streamlit UI]
+    UI --> API[FastAPI]
+    Client[API client] --> API
+    API -->|upload as queued job| DB[(PostgreSQL + pgvector)]
+    Worker[Ingestion worker] -->|claim job, save status| DB
+    Worker --> Parse[Parse PDF, MD, TXT]
+    Parse --> Chunk[Page-aware chunking]
+    Chunk --> Embed[Local BGE embeddings]
+    Embed -->|documents, chunks, vectors| DB
+    UI -->|SSE job progress| API
+    API -->|keyword, vector, hybrid search| DB
+    API -->|retrieved evidence| LLM[Gemini or OpenRouter]
+    LLM --> Validate[Validate response and citations]
+    Validate --> API
+    API --> User
+```
+
+### Components
+
+- **Streamlit UI** uploads files, displays ingestion progress and citations,
+  and sends questions to the API.
+- **FastAPI** accepts uploads, exposes job-stage events, lists/deletes
+  documents, and serves `/ask`.
+- **Worker** claims queued jobs, parses supported files, chunks each page,
+  computes local embeddings, and indexes them. Changed content under the same
+  filename replaces the prior chunks and increments the version.
+- **PostgreSQL + pgvector** stores job payloads/status, document metadata,
+  searchable text, and vectors. Keyword search uses PostgreSQL full-text
+  search; vector search uses cosine distance; hybrid combines ranks.
+- **Answering service** passes retrieved evidence to Gemini or OpenRouter,
+  validates citations against retrieved passage IDs, and abstains when no
+  evidence is found.
+
 ## Setup
 
 Requires Python 3.13+, [uv](https://docs.astral.sh/uv/), Docker Compose, and a
@@ -22,6 +59,15 @@ Gemini or OpenRouter API key for answer generation.
    On a new database volume, Compose initializes the schema from
    `sql/schema.sql`. The API is at `http://localhost:8000`; API docs are at
    `http://localhost:8000/docs`.
+
+Start the Streamlit UI in another terminal:
+
+```powershell
+uv run streamlit run streamlit_app.py
+```
+
+Open `http://localhost:8501`. It connects to `http://localhost:8000` by
+default; set `DOCGUARD_API_URL` if the API runs at another URL.
 
 To run API and worker on the host instead, start PostgreSQL with
 `docker compose up -d postgres`, then run:
