@@ -60,11 +60,6 @@ Gemini or OpenRouter API key for answer generation.
    `sql/schema.sql`. The API is at `http://localhost:8000`; API docs are at
    `http://localhost:8000/docs`.
 
-Start the Streamlit UI in another terminal:
-
-```powershell
-uv run streamlit run streamlit_app.py
-```
 
 Open `http://localhost:8501`. It connects to `http://localhost:8000` by
 default; set `DOCGUARD_API_URL` if the API runs at another URL.
@@ -82,6 +77,13 @@ Run the evaluation with a healthy database and configured provider key:
 ```powershell
 uv run python -m eval.run_eval --provider gemini
 ```
+
+Start the Streamlit UI in another terminal:
+
+```powershell
+uv run streamlit run streamlit_app.py
+```
+
 
 ## Behavior and limits
 
