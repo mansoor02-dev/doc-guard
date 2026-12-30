@@ -1,3 +1,4 @@
+import hashlib
 import json
 import time
 from collections.abc import Iterator
@@ -33,6 +34,21 @@ def upload_document(file: Annotated[UploadFile, File()]) -> dict[str, str]:
         )
     
     with db.pool.connection() as connection:
+        content_hash = hashlib.sha256(content).hexdigest()
+        duplicate = connection.execute(
+            """
+            SELECT name
+            FROM documents
+            WHERE content_hash = %s AND name <> %s
+            """,
+            (content_hash, file_name),
+        ).fetchone()
+        if duplicate is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Identical content already exists as '{duplicate[0]}'",
+            )
+
         row = connection.execute(
             """
             INSERT INTO jobs (file_name, content, status)
@@ -86,7 +102,15 @@ def delete_document(document_id: UUID) -> Response:
 
         with connection.transaction():
             connection.execute(
-                "DELETE FROM jobs WHERE file_name = %s AND status = 'queued'",
+                """
+                UPDATE jobs
+                SET status = 'failed',
+                    stage = 'failed',
+                    error = 'Document deleted',
+                    lease_token = NULL
+                WHERE file_name = %s
+                  AND status IN ('queued', 'running')
+                """,
                 (document[0],),
             )
             connection.execute(

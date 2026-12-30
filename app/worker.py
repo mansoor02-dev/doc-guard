@@ -308,6 +308,21 @@ def _process_owned(job: dict[str, Any], renewer: _LeaseRenewer) -> None:
             if owner is None:
                 raise LostLeaseError(f"Lease for job {job_id} is no longer active")
 
+            connection.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(%s)::bigint)",
+                (content_hash,),
+            )
+            duplicate = connection.execute(
+                """
+                SELECT id
+                FROM documents
+                WHERE content_hash = %s AND name <> %s
+                """,
+                (content_hash, file_name),
+            ).fetchone()
+            if duplicate is not None:
+                return
+
             existing = connection.execute(
                 """
                 SELECT id, version, content_hash

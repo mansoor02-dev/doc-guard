@@ -29,12 +29,18 @@ class ApiError(Exception):
     pass
 
 
-def _request(path: str, *, data: bytes | None = None, headers: dict[str, str] | None = None) -> bytes:
+def _request(
+    path: str,
+    *,
+    data: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    method: str | None = None,
+) -> bytes:
     request = urllib.request.Request(
         f"{API_URL}{path}",
         data=data,
         headers=headers or {},
-        method="POST" if data is not None else "GET",
+        method=method or ("POST" if data is not None else "GET"),
     )
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
@@ -63,6 +69,10 @@ def list_documents() -> list[dict[str, Any]]:
     if not isinstance(documents, list):
         raise ApiError("DocGuard API returned an invalid documents list.")
     return documents
+
+
+def delete_document(document_id: str) -> None:
+    _request(f"/documents/{document_id}", method="DELETE")
 
 
 def upload_document(name: str, content: bytes) -> str:
@@ -193,6 +203,7 @@ def main() -> None:
     _inject_styles()
     st.session_state.setdefault("conversation", [])
     st.session_state.setdefault("upload_key", 0)
+    st.session_state.setdefault("delete_confirmation_id", None)
 
     with st.sidebar:
         st.markdown(
@@ -201,6 +212,13 @@ def main() -> None:
         )
         st.divider()
         st.subheader("Documents")
+        delete_feedback = st.session_state.pop("delete_feedback", None)
+        if delete_feedback:
+            feedback_type, feedback_message = delete_feedback
+            if feedback_type == "success":
+                st.success(feedback_message)
+            else:
+                st.error(feedback_message)
         try:
             documents = list_documents()
             if documents:
@@ -210,6 +228,8 @@ def main() -> None:
                     )
                     for document in documents
                 }
+                if st.session_state.get("selected_document") not in labels:
+                    st.session_state["selected_document"] = next(iter(labels))
                 selected_id = st.radio(
                     "Select a document",
                     options=list(labels),
@@ -225,6 +245,40 @@ def main() -> None:
             documents = []
             selected_id = None
             st.error(str(error))
+
+        if st.session_state.delete_confirmation_id != selected_id:
+            st.session_state.delete_confirmation_id = None
+        if selected_id is not None:
+            selected_document = next(
+                (document for document in documents if document["id"] == selected_id),
+                None,
+            )
+            if selected_document and st.button(
+                "Delete selected document",
+                use_container_width=True,
+                key="delete_selected_document",
+            ):
+                st.session_state.delete_confirmation_id = selected_id
+            if (
+                selected_document
+                and st.session_state.delete_confirmation_id == selected_id
+            ):
+                st.warning(f"Delete {selected_document['name']}? This cannot be undone.")
+                confirm_column, cancel_column = st.columns(2)
+                if confirm_column.button("Confirm delete", key="confirm_delete_document"):
+                    try:
+                        delete_document(selected_id)
+                        st.session_state.delete_feedback = (
+                            "success",
+                            f"{selected_document['name']} was deleted.",
+                        )
+                    except ApiError as error:
+                        st.session_state.delete_feedback = ("error", str(error))
+                    st.session_state.delete_confirmation_id = None
+                    st.rerun()
+                if cancel_column.button("Cancel", key="cancel_delete_document"):
+                    st.session_state.delete_confirmation_id = None
+                    st.rerun()
 
         st.divider()
         provider_label = st.selectbox(

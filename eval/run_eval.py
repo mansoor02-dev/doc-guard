@@ -18,6 +18,7 @@ from app.db import pool
 ROOT = Path(__file__).resolve().parents[1]
 CORPUS_DIR = ROOT / "eval" / "corpus"
 QUESTIONS_FILE = ROOT / "eval" / "questions.jsonl"
+RESULTS_FILE = ROOT / "eval" / "results.json"
 METHODS = ("keyword", "vector", "hybrid")
 QUESTION_INTERVAL_SECONDS = 7
 RATE_LIMIT_RETRY_SECONDS = 60
@@ -138,6 +139,9 @@ def _evaluate_question(
     return {
         "question_id": question["id"],
         "question": question["question"],
+        "answer": result.answer if result else "",
+        "abstained": result.abstained if result else False,
+        "conflict": result.conflict if result else False,
         "expected_docs": sorted(expected_docs),
         "answerable": answerable,
         "expected_conflict": expected_conflict,
@@ -212,20 +216,30 @@ def _failure_explanation(record: dict[str, Any]) -> str:
 def build_report(
     results: dict[str, list[dict[str, Any]]],
     provider: Provider,
+    model_name: str | None = None,
 ) -> str:
     summaries = {method: _metrics(records) for method, records in results.items()}
-    best_method = max(
+    best_method = min(
         METHODS,
         key=lambda method: (
-            summaries[method]["hit_at_5"],
-            summaries[method]["citation_correctness"],
-            method == "hybrid",
+            -summaries[method]["citation_correctness"],
+            -summaries[method]["correct_refusal_rate"],
+            -summaries[method]["hit_at_5"],
+            summaries[method]["p95_seconds"],
         ),
     )
+    if model_name is None:
+        model_name = (
+            settings.gemini_model
+            if provider == "gemini"
+            else settings.openrouter_model
+        )
+    winner = summaries[best_method]
     lines = [
         "# DocGuard Evaluation",
         "",
-        f"Provider: `{provider}`. This run uses synthetic documents and questions.",
+        f"Provider: `{provider}`. Model: `{model_name}`. "
+        "This run uses synthetic documents and questions.",
         "",
         "| Retrieval | Hit@5 | Citation correctness | Correct refusal | p50 latency (s) | p95 latency (s) | Tokens/question |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -239,7 +253,17 @@ def build_report(
             f"{metrics['p50_seconds']:.2f} | {metrics['p95_seconds']:.2f} | "
             f"{metrics['tokens_per_question']:.1f} |"
         )
-    lines.extend(["", f"Selected method by measured scores: **{best_method}**.", ""])
+    lines.extend([
+        "",
+        "Selection rule: citation correctness, then correct refusal rate, "
+        "then Hit@5, then lower p95 latency; "
+        f"winner: **{best_method}** "
+        f"(citation correctness {winner['citation_correctness']:.1%}, "
+        f"correct refusal rate {winner['correct_refusal_rate']:.1%}, "
+        f"Hit@5 {winner['hit_at_5']:.1%}, "
+        f"p95 latency {winner['p95_seconds']:.2f} s).",
+        "",
+    ])
 
     errored = [
         (method, record)
@@ -291,18 +315,29 @@ def run(provider: Provider) -> str:
         results: dict[str, list[dict[str, Any]]] = {
             method: [] for method in METHODS
         }
+        RESULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
         has_evaluated_question = False
         for method in METHODS:
             for question in questions:
                 if has_evaluated_question:
                     time.sleep(QUESTION_INTERVAL_SECONDS)
+                print(f"[{method}] {question['id']}", flush=True)
                 results[method].append(
                     _evaluate_question(question, method, provider)
+                )
+                RESULTS_FILE.write_text(
+                    json.dumps(results, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
                 )
                 has_evaluated_question = True
     finally:
         pool.close()
-    return build_report(results, provider)
+    model_name = (
+        settings.gemini_model
+        if provider == "gemini"
+        else settings.openrouter_model
+    )
+    return build_report(results, provider, model_name)
 
 
 def main() -> None:

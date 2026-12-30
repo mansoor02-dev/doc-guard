@@ -84,6 +84,9 @@ class FakeCursor:
 class FakeConnection:
     def __init__(self) -> None:
         self.existing_hash = sha256(b"old content").hexdigest()
+        self.duplicate_hash = False
+        self.owner_exists = True
+        self.queries: list[str] = []
         self.executed_chunks: list[tuple] = []
         self.updates: list[tuple] = []
 
@@ -94,8 +97,15 @@ class FakeConnection:
         return FakeCursor(self)
 
     def execute(self, query: str, parameters: tuple):
+        self.queries.append(query)
         if "FROM jobs" in query:
-            return SimpleNamespace(fetchone=lambda: (JOB_ID,))
+            result = (JOB_ID,) if self.owner_exists else None
+            return SimpleNamespace(fetchone=lambda: result)
+        if "pg_advisory_xact_lock" in query:
+            return SimpleNamespace(fetchone=lambda: None)
+        if "content_hash = %s AND name <>" in query:
+            result = (DOCUMENT_ID,) if self.duplicate_hash else None
+            return SimpleNamespace(fetchone=lambda: result)
         if "FROM documents" in query:
             return SimpleNamespace(
                 fetchone=lambda: (
@@ -163,3 +173,73 @@ def test_new_version_replaces_document_and_chunks(
     assert pool.connection_instance.updates[0][1] == sha256(new_content).hexdigest()
     assert pool.connection_instance.executed_chunks[0][0] == DOCUMENT_ID
     assert pool.connection_instance.executed_chunks[0][1] == 2
+
+
+def _process_with_stubs(
+    monkeypatch: pytest.MonkeyPatch,
+    pool: FakePool,
+) -> dict[str, object]:
+    content = b"new content"
+    job = {
+        "id": JOB_ID,
+        "file_name": "policy.txt",
+        "content": content,
+        "lease_token": LEASE,
+    }
+    monkeypatch.setattr(worker, "pool", pool)
+    monkeypatch.setattr(worker, "set_stage", lambda *_args: True)
+    monkeypatch.setattr(worker, "_is_duplicate", lambda _name, _hash: False)
+    monkeypatch.setattr(
+        worker,
+        "parse",
+        lambda _name, _content: [SimpleNamespace(text="new content", page_number=1)],
+    )
+    monkeypatch.setattr(
+        worker,
+        "chunk",
+        lambda _pages: [SimpleNamespace(text="new content", page_number=1)],
+    )
+    monkeypatch.setattr(
+        worker,
+        "embed",
+        lambda _texts: [[1.0] + [0.0] * 383],
+    )
+    return job
+
+
+def test_indexing_skips_content_already_stored_under_another_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = FakePool()
+    pool.connection_instance.duplicate_hash = True
+    job = _process_with_stubs(monkeypatch, pool)
+
+    worker._process_owned(job, RenewedLease())
+
+    queries = pool.connection_instance.queries
+    advisory_lock = next(
+        i for i, query in enumerate(queries) if "pg_advisory_xact_lock" in query
+    )
+    duplicate_check = next(
+        i for i, query in enumerate(queries) if "content_hash = %s AND name <>" in query
+    )
+    assert advisory_lock < duplicate_check
+    assert pool.connection_instance.updates == []
+    assert pool.connection_instance.executed_chunks == []
+
+
+def test_deleted_job_ownership_prevents_indexing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = FakePool()
+    pool.connection_instance.owner_exists = False
+    job = _process_with_stubs(monkeypatch, pool)
+
+    with pytest.raises(worker.LostLeaseError):
+        worker._process_owned(job, RenewedLease())
+
+    assert not any(
+        "pg_advisory_xact_lock" in query
+        for query in pool.connection_instance.queries
+    )
+    assert pool.connection_instance.executed_chunks == []

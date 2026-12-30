@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from hashlib import sha256
 from uuid import UUID
 
 import pytest
@@ -18,16 +19,21 @@ DOCUMENT_ID = UUID("00000000-0000-0000-0000-000000000002")
 
 
 class UploadConnection:
-    def __init__(self) -> None:
+    def __init__(self, duplicate_name: str | None = None) -> None:
+        self.duplicate_name = duplicate_name
         self.query = ""
         self.parameters = ()
+        self.queries: list[str] = []
 
     def execute(self, query: str, parameters: tuple) -> "UploadConnection":
         self.query = query
         self.parameters = parameters
+        self.queries.append(query)
         return self
 
-    def fetchone(self) -> tuple[UUID]:
+    def fetchone(self) -> tuple[UUID] | tuple[str] | None:
+        if "SELECT name" in self.query:
+            return (self.duplicate_name,) if self.duplicate_name is not None else None
         return (JOB_ID,)
 
 
@@ -61,6 +67,30 @@ def test_upload_returns_job_id(monkeypatch: pytest.MonkeyPatch) -> None:
     assert pool.connection_instance.parameters == (
         "policy.txt",
         b"Retention is 30 days.",
+    )
+
+
+def test_upload_rejects_identical_content_with_existing_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = FakePool()
+    pool.connection_instance = UploadConnection("existing.txt")
+    monkeypatch.setattr(db, "pool", pool)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/documents",
+            files={"file": ("copy.txt", b"same content")},
+        )
+
+    assert response.status_code == 409
+    assert "existing.txt" in response.json()["detail"]
+    assert not any(
+        "INSERT INTO jobs" in query for query in pool.connection_instance.queries
+    )
+    assert pool.connection_instance.parameters == (
+        sha256(b"same content").hexdigest(),
+        "copy.txt",
     )
 
 
@@ -133,8 +163,18 @@ def test_delete_document(monkeypatch: pytest.MonkeyPatch) -> None:
         response = client.delete(f"/documents/{DOCUMENT_ID}")
 
     assert response.status_code == 204
-    assert any("DELETE FROM jobs" in query for query in pool.connection_instance.queries)
-    assert any("DELETE FROM documents" in query for query in pool.connection_instance.queries)
+    queries = pool.connection_instance.queries
+    jobs_update = next(i for i, query in enumerate(queries) if "UPDATE jobs" in query)
+    document_delete = next(
+        i for i, query in enumerate(queries) if "DELETE FROM documents" in query
+    )
+    assert jobs_update < document_delete
+    assert not any("DELETE FROM jobs" in query for query in queries)
+    assert "status IN ('queued', 'running')" in queries[jobs_update]
+    assert "stage = 'failed'" in queries[jobs_update]
+    assert "error = 'Document deleted'" in queries[jobs_update]
+    assert "lease_token = NULL" in queries[jobs_update]
+    assert pool.connection_instance.parameters[jobs_update] == ("policy.txt",)
 
 
 def test_delete_unknown_document_returns_404(monkeypatch: pytest.MonkeyPatch) -> None:
