@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 from psycopg.rows import dict_row
 
 from app.db import pool
-from app.ingestion import chunk, embed, parse
+from app.ingestion import chunk, embed, load_model, parse
 
 
 LEASE_DURATION_SECONDS = 300
@@ -370,6 +370,9 @@ def _process_owned(job: dict[str, Any], renewer: _LeaseRenewer) -> None:
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     logging.info("worker started")
+    logging.info("Loading embedding model")
+    load_model()
+    logging.info("Embedding model loaded")
     pool.open()
     try:
         ensure_lease_schema()

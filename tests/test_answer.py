@@ -116,6 +116,7 @@ def test_answer_endpoint_maps_timeout_and_rate_limit(
             pass
 
     monkeypatch.setattr(db, "pool", FakePool())
+    monkeypatch.setattr("app.main.load_model", lambda: None)
     monkeypatch.setattr(
         service,
         "answer_question",

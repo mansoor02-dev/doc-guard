@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Sequence
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pypdf import PdfReader
 
+from app.config import settings
+
 if TYPE_CHECKING:
     from sentence_transformers import SentenceTransformer
 
@@ -56,8 +58,8 @@ def parse(file_name: str, content: bytes) -> list[ParsedPage]:
 def chunk(
     pages: Sequence[ParsedPage],
     *,
-    chunk_size: int = 1000,
-    chunk_overlap: int = 200,
+    chunk_size: int = 512,
+    chunk_overlap: int = 100,
 ) -> list[TextChunk]:
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=chunk_size,
@@ -74,7 +76,11 @@ def chunk(
 def _load_embedding_model() -> SentenceTransformer:
     from sentence_transformers import SentenceTransformer
 
-    return SentenceTransformer(EMBEDDING_MODEL)
+    return SentenceTransformer(EMBEDDING_MODEL, token=settings.hf_token or None)
+
+
+def load_model() -> None:
+    _load_embedding_model()
 
 
 def embed(texts: Sequence[str]) -> list[list[float]]:

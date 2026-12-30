@@ -4,6 +4,8 @@ name: docguard
 x-app-environment: &app-environment
   DATABASE_URL: postgresql://postgres:postgres@postgres:5432/postgres
   LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
+  HF_TOKEN: ${HF_TOKEN:-}
+  HF_HOME: /models
   GEMINI_API_KEY: ${GEMINI_API_KEY:-}
   OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
   GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
@@ -38,6 +40,8 @@ services:
       context: .
       dockerfile: Dockerfile
     environment: *app-environment
+    volumes:
+      - hfcache:/models
     ports:
       - "8000:8000"
     depends_on:
@@ -51,6 +55,8 @@ services:
     image: docguard:local
     command: ["python", "-m", "app.worker"]
     environment: *app-environment
+    volumes:
+      - hfcache:/models
     depends_on:
       postgres:
         condition: service_healthy
@@ -59,4 +65,5 @@ services:
     stop_grace_period: 15s
 
 volumes:
+  hfcache:
   pgdata:

@@ -7,6 +7,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     database_url: str
     llm_provider: Literal["gemini", "openrouter"] = "gemini"
+    hf_token: str | None = Field(default=None, repr=False)
     gemini_api_key: str | None = Field(default=None, repr=False)
     openrouter_api_key: str | None = Field(default=None, repr=False)
     gemini_model: str = Field(default="gemini-2.5-flash", min_length=1)

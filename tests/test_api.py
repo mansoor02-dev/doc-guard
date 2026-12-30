@@ -8,6 +8,11 @@ from app import db
 from app.main import app
 
 
+@pytest.fixture(autouse=True)
+def stub_embedding_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("app.main.load_model", lambda: None)
+
+
 JOB_ID = UUID("00000000-0000-0000-0000-000000000001")
 DOCUMENT_ID = UUID("00000000-0000-0000-0000-000000000002")
 
