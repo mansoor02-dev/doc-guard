@@ -12,6 +12,7 @@ import streamlit as st
 
 
 API_URL = os.environ.get("DOCGUARD_API_URL", "http://localhost:8000").rstrip("/")
+PROVIDER_LABELS = {"Gemini": "gemini", "OpenRouter": "openrouter"}
 STAGES = {
     "queued": ("Queued for processing", 5),
     "recovering": ("Resuming processing", 10),
@@ -103,8 +104,8 @@ def ingestion_events(job_id: str) -> Iterator[tuple[str, str | None]]:
         raise ApiError(f"Could not track upload: {error.reason}") from error
 
 
-def ask(question: str) -> dict[str, Any]:
-    body = json.dumps({"question": question}).encode("utf-8")
+def ask(question: str, provider: str) -> dict[str, Any]:
+    body = json.dumps({"question": question, "provider": provider}).encode("utf-8")
     response = _api_json(
         "/ask",
         data=body,
@@ -226,6 +227,15 @@ def main() -> None:
             st.error(str(error))
 
         st.divider()
+        provider_label = st.selectbox(
+            "Answer provider",
+            options=list(PROVIDER_LABELS),
+            key="answer_provider",
+        )
+        provider = PROVIDER_LABELS[provider_label]
+        st.caption("Choose Gemini or OpenRouter for answers.")
+
+        st.divider()
         st.caption("Upload a document")
         uploaded_file = st.file_uploader(
             "Choose a PDF, Markdown, or TXT file",
@@ -299,7 +309,7 @@ def main() -> None:
         with st.chat_message("assistant"):
             with st.spinner("Searching documents and preparing an answer…"):
                 try:
-                    result = ask(question)
+                    result = ask(question, provider)
                 except ApiError as error:
                     st.error(f"Could not get an answer: {error}")
                     return
