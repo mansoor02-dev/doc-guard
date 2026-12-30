@@ -99,6 +99,16 @@ for implementation trade-offs.
 Scanned-image OCR is not supported. The first document processed may take
 longer while the worker downloads and loads the local embedding model.
 
+## Page-aware chunking
+
+The parser represents extracted text as pages with a 1-based page number. PDFs
+are extracted one physical page at a time; each Markdown or TXT file is treated
+as a single page (page 1). The chunker then runs the text splitter separately
+for each page, using a 1,000-character target and 200-character overlap. A
+chunk never spans a page boundary, and each resulting chunk keeps its source
+page number. The worker stores that value in `chunks.page`, which is returned
+with citations.
+
 ## Quick start
 
 Requirements: Python 3.13 or newer, [uv](https://docs.astral.sh/uv/), and
@@ -143,6 +153,22 @@ Docker Compose.
 The worker downloads/loads the local embedding model when it first processes a
 document. Keep this terminal open while using the API from a second PowerShell
 terminal. Stop the services with `Ctrl+C` or `docker compose down`.
+
+## Streamlit dashboard
+
+With the API and worker running as above, start the DocGuard dashboard in a
+separate terminal:
+
+```powershell
+uv sync --extra dashboard
+uv run streamlit run streamlit_app.py
+```
+
+The dashboard connects to `http://localhost:8000` by default. Set
+`DOCGUARD_API_URL` to use a different API URL. Upload PDF, Markdown, and TXT
+files, monitor ingestion, and ask questions with cited answers. The current
+`/ask` API searches across all indexed documents and does not provide
+document-specific filtering.
 
 ## Live demo (PowerShell)
 

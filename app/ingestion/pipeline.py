@@ -15,7 +15,6 @@ if TYPE_CHECKING:
 
 EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
 
-
 @dataclass(frozen=True)
 class ParsedPage:
     text: str

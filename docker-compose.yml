@@ -1,3 +1,15 @@
+
+name: docguard
+
+x-app-environment: &app-environment
+  DATABASE_URL: postgresql://postgres:postgres@postgres:5432/postgres
+  LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
+  GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+  OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+  GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+  OPENROUTER_MODEL: ${OPENROUTER_MODEL:-perplexity/pplx-decider-flash-v1.3:free}
+  VECTOR_MIN_SIMILARITY: ${VECTOR_MIN_SIMILARITY:-0.35}
+
 services:
   postgres:
     image: pgvector/pgvector:pg17
@@ -11,36 +23,40 @@ services:
       - pgdata:/var/lib/postgresql/data
       - ./sql/schema.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h localhost -U $$POSTGRES_USER -d $$POSTGRES_DB"]   # hint: pg_isready
+      test:
+        - CMD-SHELL
+        - pg_isready -h localhost -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"
       interval: 5s
+      timeout: 3s
       retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
   api:
-    build: .
-    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
-    environment:
-      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/postgres
-      LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
-      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
-      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-perplexity/pplx-decider-flash-v1.3:free}
-      VECTOR_MIN_SIMILARITY: ${VECTOR_MIN_SIMILARITY:-0.35}
+    image: docguard:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment: *app-environment
     ports:
       - "8000:8000"
     depends_on:
       postgres:
         condition: service_healthy
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 15s
+
   worker:
-    build: .
+    image: docguard:local
     command: ["python", "-m", "app.worker"]
-    environment:
-      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/postgres
-      LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+    environment: *app-environment
     depends_on:
       postgres:
         condition: service_healthy
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 15s
 
 volumes:
   pgdata:
