@@ -29,12 +29,15 @@ flowchart LR
 ### Components
 
 - **Streamlit UI** uploads files, displays ingestion progress and citations,
-  and sends questions to the API.
+  and sends questions to the API. In the Compose stack, open
+  `http://localhost:8501`; the UI calls the API at `http://api:8000` inside
+  Compose and at `http://localhost:8000` when run on the host.
 - **FastAPI** accepts uploads, exposes job-stage events, lists/deletes
   documents, and serves `/ask`.
 - **Worker** claims queued jobs, parses supported files, chunks each page,
   computes local embeddings, and indexes them. Changed content under the same
   filename replaces the prior chunks and increments the version.
+- **Compose worker count** the stack starts one ingestion worker process.
 - **PostgreSQL + pgvector** stores job payloads/status, document metadata,
   searchable text, and vectors. Keyword search uses PostgreSQL full-text
   search; vector search uses cosine distance; hybrid combines ranks.
@@ -96,12 +99,21 @@ uv run streamlit run streamlit_app.py
   overlap repeats context and increases stored chunks, while fixed character
   sizes can split semantic units.
 - Search supports PostgreSQL keyword, pgvector vector, and hybrid retrieval.
-  The API defaults to hybrid. `docs/evaluation_report.md` currently contains no
-  measured comparison or winning method, so it does not establish a
-  benchmark-selected method.
+  The API currently defaults to hybrid. The measured
+  `docs/evaluation_report.md` selects vector retrieval by its stated
+  citation-correctness-first rule.
 - Answers without retrieved evidence abstain without calling the LLM. Citations
   are validated against retrieved passage IDs. Search spans all documents;
   document-specific filters and user/tenant isolation are not implemented.
+- Re-uploading the same filename is a separate queued ingestion job, not a
+  transactional sequence guarantee across overlapping workers. There is no
+  cross-job completion ordering: an older queued version can finish after a
+  newer one.
+- This MVP cuts scanned-image OCR, document-specific search filters,
+  user/tenant isolation, retained historical document versions, paginated
+  document listing, and multi-worker ingestion. The default Compose stack also
+  stores uploaded bytes and queued job state in PostgreSQL, so the queue is not
+  separated from the database.
 
 See [docs/design_note.md](docs/design_note.md) for retrieval trade-offs, deferred
 scope, and scale considerations.
