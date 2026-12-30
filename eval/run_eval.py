@@ -31,8 +31,8 @@ def load_questions() -> list[dict[str, Any]]:
         for line in QUESTIONS_FILE.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    if len(questions) < 30:
-        raise ValueError("Evaluation requires at least 30 labeled questions")
+    if len(questions) < 34:
+        raise ValueError("Evaluation requires at least 34 labeled questions")
     for question in questions:
         required = {"id", "question", "expected_docs", "answerable", "conflict"}
         if not required.issubset(question):

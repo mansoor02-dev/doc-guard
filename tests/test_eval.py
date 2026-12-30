@@ -1,6 +1,20 @@
 from types import SimpleNamespace
+import json
+from pathlib import Path
 
 from eval import run_eval
+
+
+def test_evaluation_has_34_questions_and_conflicts() -> None:
+    questions_file = Path(__file__).resolve().parents[1] / "eval" / "questions.jsonl"
+    questions = [
+        json.loads(line)
+        for line in questions_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+    assert len(questions) == 34
+    assert sum(question["conflict"] for question in questions) >= 4
 
 
 def _record(
