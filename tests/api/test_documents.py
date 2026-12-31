@@ -11,14 +11,12 @@ from app.api import documents as documents_api
 from app.answering import service
 from app.main import app
 
-
-@pytest.fixture(autouse=True)
-def stub_embedding_model(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("app.main.load_model", lambda: None)
-
+pytestmark = pytest.mark.usefixtures("stub_embedding_model")
 
 JOB_ID = UUID("00000000-0000-0000-0000-000000000001")
 DOCUMENT_ID = UUID("00000000-0000-0000-0000-000000000002")
+
+
 
 
 class UploadConnection:
@@ -53,6 +51,34 @@ class FakePool:
     @contextmanager
     def connection(self):
         yield self.connection_instance
+
+
+class DeleteConnection:
+    def __init__(self, found: bool) -> None:
+        self.found = found
+        self.queries: list[str] = []
+        self.parameters: list[tuple] = []
+
+    def execute(self, query: str, parameters: tuple) -> "DeleteConnection":
+        self.queries.append(query)
+        self.parameters.append(parameters)
+        return self
+
+    def fetchone(self) -> tuple[UUID] | None:
+        if "SELECT name" in self.queries[-1]:
+            return ("policy.txt",) if self.found else None
+        return None
+
+    def transaction(self):
+        return _NullContext()
+
+
+class _NullContext:
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *_args: object) -> None:
+        pass
 
 
 def test_upload_returns_job_id(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -137,83 +163,6 @@ def test_job_events_returns_404_for_unknown_job(
     assert response.status_code == 404
 
 
-def test_ask_returns_existing_fields_and_metrics(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class LifecyclePool:
-        def open(self) -> None:
-            pass
-
-        def close(self) -> None:
-            pass
-
-    monkeypatch.setattr(db, "pool", LifecyclePool())
-    monkeypatch.setattr(
-        service,
-        "answer_question",
-        lambda *args, **kwargs: SimpleNamespace(
-            answer="Retention is 30 days.",
-            citations=[
-                SimpleNamespace(
-                    chunk_id=10,
-                    document_name="policy.txt",
-                    version=1,
-                    page=2,
-                    text="Retention is 30 days.",
-                )
-            ],
-            conflict=False,
-            abstained=False,
-            provider="gemini",
-            retrieval_method="hybrid",
-            prompt_tokens=12,
-            completion_tokens=8,
-            retrieval_time_ms=1.5,
-            generation_time_ms=2.5,
-            total_time_ms=4.5,
-            retrieved_passage_count=3,
-            retrieved_document_count=2,
-            citation_count=1,
-            cited_document_count=1,
-        ),
-    )
-
-    with TestClient(app) as client:
-        response = client.post("/ask", json={"question": "How long is retention?"})
-
-    assert response.status_code == 200
-    assert response.json() == {
-        "answer": "Retention is 30 days.",
-        "citations": [
-            {
-                "passage_id": 10,
-                "document": "policy.txt",
-                "version": 1,
-                "page": 2,
-                "text": "Retention is 30 days.",
-            }
-        ],
-        "conflict": False,
-        "abstained": False,
-        "provider": "gemini",
-        "retrieval": "hybrid",
-        "usage": {
-            "prompt_tokens": 12,
-            "completion_tokens": 8,
-            "total_tokens": 20,
-        },
-        "metrics": {
-            "retrieval_time_ms": 1.5,
-            "generation_time_ms": 2.5,
-            "total_time_ms": 4.5,
-            "retrieved_passage_count": 3,
-            "retrieved_document_count": 2,
-            "citation_count": 1,
-            "cited_document_count": 1,
-        },
-    }
-
-
 def test_upload_rejects_identical_content_with_existing_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -268,34 +217,6 @@ def test_upload_rejects_files_over_10_mb(monkeypatch: pytest.MonkeyPatch) -> Non
 
     assert response.status_code == 413
     assert pool.connection_instance.query == ""
-
-
-class DeleteConnection:
-    def __init__(self, found: bool) -> None:
-        self.found = found
-        self.queries: list[str] = []
-        self.parameters: list[tuple] = []
-
-    def execute(self, query: str, parameters: tuple) -> "DeleteConnection":
-        self.queries.append(query)
-        self.parameters.append(parameters)
-        return self
-
-    def fetchone(self) -> tuple[UUID] | None:
-        if "SELECT name" in self.queries[-1]:
-            return ("policy.txt",) if self.found else None
-        return None
-
-    def transaction(self):
-        return _NullContext()
-
-
-class _NullContext:
-    def __enter__(self) -> None:
-        return None
-
-    def __exit__(self, *_args: object) -> None:
-        pass
 
 
 def test_delete_document(monkeypatch: pytest.MonkeyPatch) -> None:

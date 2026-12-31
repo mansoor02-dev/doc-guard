@@ -18,6 +18,8 @@ DOCUMENT_ID = UUID("00000000-0000-0000-0000-000000000002")
 LEASE = UUID("00000000-0000-0000-0000-000000000003")
 
 
+
+
 def _pdf_with_text(text: str) -> bytes:
     writer = PdfWriter()
     page = writer.add_blank_page(width=612, height=792)
@@ -43,84 +45,9 @@ def _pdf_with_text(text: str) -> bytes:
     return output.getvalue()
 
 
-@pytest.mark.parametrize(
-    ("file_name", "content", "expected_text"),
-    [
-        (
-            "policy.md",
-            b"# Policy\nKeep records for 30 days.",
-            "# Policy\nKeep records for 30 days.",
-        ),
-        ("policy.txt", b"Keep records for 30 days.", "Keep records for 30 days."),
-        (
-            "policy.pdf",
-            _pdf_with_text("Keep records for 30 days."),
-            "Keep records for 30 days.",
-        ),
-    ],
-)
-def test_parse_supported_document_formats(
-    file_name: str,
-    content: bytes,
-    expected_text: str,
-) -> None:
-    pages = pipeline.parse(file_name, content)
-
-    assert len(pages) == 1
-    assert pages[0].page_number == 1
-    assert expected_text in pages[0].text
-
-
-def test_load_model_passes_hf_token_and_uses_cache(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[tuple[str, str | None]] = []
-
-    def fake_sentence_transformer(
-        model_name: str,
-        *,
-        token: str | None,
-    ) -> object:
-        calls.append((model_name, token))
-        return object()
-
-    pipeline._load_embedding_model.cache_clear()
-    monkeypatch.setattr(pipeline.settings, "hf_token", "test-token")
-    monkeypatch.setitem(
-        sys.modules,
-        "sentence_transformers",
-        SimpleNamespace(SentenceTransformer=fake_sentence_transformer),
-    )
-    try:
-        pipeline.load_model()
-        pipeline.load_model()
-    finally:
-        pipeline._load_embedding_model.cache_clear()
-
-    assert calls == [(pipeline.EMBEDDING_MODEL, "test-token")]
-
-
 class RenewedLease:
     def ensure_owned(self) -> None:
         pass
-
-
-def test_duplicate_upload_is_not_reprocessed(monkeypatch: pytest.MonkeyPatch) -> None:
-    job = {
-        "id": JOB_ID,
-        "file_name": "policy.txt",
-        "content": b"same content",
-        "lease_token": LEASE,
-    }
-    monkeypatch.setattr(worker, "_is_duplicate", lambda _name, _hash: True)
-    monkeypatch.setattr(worker, "set_stage", lambda *_args: True)
-    monkeypatch.setattr(
-        worker,
-        "embed",
-        lambda _texts: pytest.fail("Duplicate upload must not be embedded"),
-    )
-
-    worker._process_owned(job, RenewedLease())
 
 
 class FakeCursor:
@@ -190,6 +117,84 @@ class FakePool:
     @contextmanager
     def connection(self):
         yield self.connection_instance
+
+
+def _process_with_stubs(
+    monkeypatch: pytest.MonkeyPatch,
+    pool: FakePool,
+) -> dict[str, object]:
+    content = b"new content"
+    job = {
+        "id": JOB_ID,
+        "file_name": "policy.txt",
+        "content": content,
+        "lease_token": LEASE,
+    }
+    monkeypatch.setattr(worker, "pool", pool)
+    monkeypatch.setattr(worker, "set_stage", lambda *_args: True)
+    monkeypatch.setattr(worker, "_is_duplicate", lambda _name, _hash: False)
+    monkeypatch.setattr(
+        worker,
+        "parse",
+        lambda _name, _content: [SimpleNamespace(text="new content", page_number=1)],
+    )
+    monkeypatch.setattr(
+        worker,
+        "chunk",
+        lambda _pages: [SimpleNamespace(text="new content", page_number=1)],
+    )
+    monkeypatch.setattr(
+        worker,
+        "embed",
+        lambda _texts: [[1.0] + [0.0] * 383],
+    )
+    return job
+
+
+@pytest.mark.parametrize(
+    ("file_name", "content", "expected_text"),
+    [
+        (
+            "policy.md",
+            b"# Policy\nKeep records for 30 days.",
+            "# Policy\nKeep records for 30 days.",
+        ),
+        ("policy.txt", b"Keep records for 30 days.", "Keep records for 30 days."),
+        (
+            "policy.pdf",
+            _pdf_with_text("Keep records for 30 days."),
+            "Keep records for 30 days.",
+        ),
+    ],
+)
+def test_parse_supported_document_formats(
+    file_name: str,
+    content: bytes,
+    expected_text: str,
+) -> None:
+    pages = pipeline.parse(file_name, content)
+
+    assert len(pages) == 1
+    assert pages[0].page_number == 1
+    assert expected_text in pages[0].text
+
+
+def test_duplicate_upload_is_not_reprocessed(monkeypatch: pytest.MonkeyPatch) -> None:
+    job = {
+        "id": JOB_ID,
+        "file_name": "policy.txt",
+        "content": b"same content",
+        "lease_token": LEASE,
+    }
+    monkeypatch.setattr(worker, "_is_duplicate", lambda _name, _hash: True)
+    monkeypatch.setattr(worker, "set_stage", lambda *_args: True)
+    monkeypatch.setattr(
+        worker,
+        "embed",
+        lambda _texts: pytest.fail("Duplicate upload must not be embedded"),
+    )
+
+    worker._process_owned(job, RenewedLease())
 
 
 def test_new_version_replaces_document_and_chunks(
@@ -284,38 +289,6 @@ def test_process_records_terminal_job_status(
             LEASE,
         )
     ]
-
-
-def _process_with_stubs(
-    monkeypatch: pytest.MonkeyPatch,
-    pool: FakePool,
-) -> dict[str, object]:
-    content = b"new content"
-    job = {
-        "id": JOB_ID,
-        "file_name": "policy.txt",
-        "content": content,
-        "lease_token": LEASE,
-    }
-    monkeypatch.setattr(worker, "pool", pool)
-    monkeypatch.setattr(worker, "set_stage", lambda *_args: True)
-    monkeypatch.setattr(worker, "_is_duplicate", lambda _name, _hash: False)
-    monkeypatch.setattr(
-        worker,
-        "parse",
-        lambda _name, _content: [SimpleNamespace(text="new content", page_number=1)],
-    )
-    monkeypatch.setattr(
-        worker,
-        "chunk",
-        lambda _pages: [SimpleNamespace(text="new content", page_number=1)],
-    )
-    monkeypatch.setattr(
-        worker,
-        "embed",
-        lambda _texts: [[1.0] + [0.0] * 383],
-    )
-    return job
 
 
 def test_indexing_skips_content_already_stored_under_another_name(

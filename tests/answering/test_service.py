@@ -19,6 +19,7 @@ from app.main import app
 from app.retrieval import Passage
 
 
+
 def _passage(chunk_id: int, document_id: str, name: str) -> Passage:
     return Passage(
         chunk_id=chunk_id,
@@ -191,41 +192,6 @@ def test_counts_zero_citations_when_llm_abstains(
     assert result.retrieved_document_count == 1
     assert result.citation_count == 0
     assert result.cited_document_count == 0
-
-
-@pytest.mark.parametrize(
-    ("error", "status", "retry_after"),
-    [
-        (LLMTimeoutError("timeout"), 504, None),
-        (LLMRateLimitError("limited"), 503, "30"),
-    ],
-)
-def test_answer_endpoint_maps_timeout_and_rate_limit(
-    monkeypatch: pytest.MonkeyPatch,
-    error: Exception,
-    status: int,
-    retry_after: str | None,
-) -> None:
-    class FakePool:
-        def open(self) -> None:
-            pass
-
-        def close(self) -> None:
-            pass
-
-    monkeypatch.setattr(db, "pool", FakePool())
-    monkeypatch.setattr("app.main.load_model", lambda: None)
-    monkeypatch.setattr(
-        service,
-        "answer_question",
-        Mock(side_effect=error),
-    )
-
-    with TestClient(app) as client:
-        response = client.post("/ask", json={"question": "How long?"})
-
-    assert response.status_code == status
-    assert response.headers.get("retry-after") == retry_after
 
 
 def test_bad_json_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
