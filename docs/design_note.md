@@ -9,7 +9,7 @@ Scanned-image OCR is not supported. The worker uses local
 `BAAI/bge-small-en-v1.5` embeddings and stores normalized 384-dimensional
 vectors.
 
-Pages are split independently with a 1,000-character target and 200-character
+Pages are split independently with a 512-character target and 100-character
 overlap. Keeping chunks within a page makes citations straightforward; overlap
 preserves nearby context at the cost of repeating text and embedding/storage
 work. Character-based boundaries do not guarantee semantic boundaries. The

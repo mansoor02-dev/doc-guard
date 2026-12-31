@@ -94,7 +94,7 @@ uv run streamlit run streamlit_app.py
   UTF-8. Re-uploading unchanged content under the same filename is a duplicate;
   changed content replaces chunks and increments the version. Previous versions
   are not retained.
-- Chunks are split per page at a 1,000-character target with 200-character
+- Chunks are split per page at a 512-character target with 100-character
   overlap. This retains page citations and avoids crossing page boundaries;
   overlap repeats context and increases stored chunks, while fixed character
   sizes can split semantic units.
