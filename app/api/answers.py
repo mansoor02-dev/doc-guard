@@ -75,4 +75,13 @@ def ask(request: AskRequest) -> dict[str, object]:
             "completion_tokens": result.completion_tokens,
             "total_tokens": result.prompt_tokens + result.completion_tokens,
         },
+        "metrics": {
+            "retrieval_time_ms": result.retrieval_time_ms,
+            "generation_time_ms": result.generation_time_ms,
+            "total_time_ms": result.total_time_ms,
+            "retrieved_passage_count": result.retrieved_passage_count,
+            "retrieved_document_count": result.retrieved_document_count,
+            "citation_count": result.citation_count,
+            "cited_document_count": result.cited_document_count,
+        },
     }

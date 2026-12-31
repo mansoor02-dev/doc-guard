@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import UUID
 
@@ -55,13 +56,65 @@ def test_abstention_when_no_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(service, "search", Mock(return_value=[]))
     provider = Mock(side_effect=AssertionError("LLM must not be called"))
     monkeypatch.setattr(service, "create_provider", provider)
+    clock = Mock(side_effect=[10.0, 11.0, 12.0, 13.0])
+    monkeypatch.setattr(service, "time", SimpleNamespace(perf_counter=clock))
 
     result = service.answer_question("unknown question", provider="gemini")
 
     assert result.abstained
     assert result.answer == service.NO_ANSWER
     assert result.citations == []
+    assert result.prompt_tokens == 0
+    assert result.completion_tokens == 0
+    assert result.retrieved_passage_count == 0
+    assert result.retrieved_document_count == 0
+    assert result.citation_count == 0
+    assert result.cited_document_count == 0
+    assert result.retrieval_time_ms == 1000
+    assert result.generation_time_ms == 0
+    assert result.total_time_ms == 3000
     provider.assert_not_called()
+
+
+def test_counts_multiple_passages_and_citations_from_one_document(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    passages = [
+        _passage(10, "00000000-0000-0000-0000-000000000001", "policy.md"),
+        _passage(11, "00000000-0000-0000-0000-000000000001", "policy.md"),
+    ]
+    monkeypatch.setattr(service, "search", Mock(return_value=passages))
+    _patch_provider(
+        monkeypatch,
+        '{"answer":"supported","citation_ids":[10,11],"conflict":false,'
+        '"abstained":false}',
+    )
+
+    result = service.answer_question("question", provider="gemini")
+
+    assert result.retrieved_passage_count == 2
+    assert result.retrieved_document_count == 1
+    assert result.citation_count == 2
+    assert result.cited_document_count == 1
+
+
+def test_answer_reports_retrieval_generation_and_total_times(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(service, "search", Mock(return_value=_one_passage()))
+    _patch_provider(
+        monkeypatch,
+        '{"answer":"supported","citation_ids":[10],"conflict":false,'
+        '"abstained":false}',
+    )
+    clock = Mock(side_effect=[10.0, 11.0, 12.0, 13.0, 14.0, 15.0])
+    monkeypatch.setattr(service, "time", SimpleNamespace(perf_counter=clock))
+
+    result = service.answer_question("question", provider="gemini")
+
+    assert result.retrieval_time_ms == 1000
+    assert result.generation_time_ms == 1000
+    assert result.total_time_ms == 5000
 
 
 def test_conflict_needs_two_documents(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -93,6 +146,28 @@ def test_conflict_citing_two_documents_is_accepted(
 
     assert result.conflict
     assert result.citations == passages
+    assert result.retrieved_passage_count == 2
+    assert result.retrieved_document_count == 2
+    assert result.citation_count == 2
+    assert result.cited_document_count == 2
+
+
+def test_counts_zero_citations_when_llm_abstains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(service, "search", Mock(return_value=_one_passage()))
+    _patch_provider(
+        monkeypatch,
+        '{"answer":"Not enough information","citation_ids":[],"conflict":false,'
+        '"abstained":true}',
+    )
+
+    result = service.answer_question("question", provider="gemini")
+
+    assert result.retrieved_passage_count == 1
+    assert result.retrieved_document_count == 1
+    assert result.citation_count == 0
+    assert result.cited_document_count == 0
 
 
 @pytest.mark.parametrize(

@@ -70,12 +70,29 @@ def index_corpus() -> None:
             raise
 
 
-def _percentile(values: list[float], percentile: float) -> float:
+def _percentile(values: list[float], percentile: float) -> float | None:
     if not values:
-        return 0.0
+        return None
     ordered = sorted(values)
     index = max(0, math.ceil(percentile * len(ordered)) - 1)
     return ordered[index]
+
+
+def _format_percent(value: float | None) -> str:
+    return f"{value:.1%}" if value is not None else "N/A"
+
+
+def _format_rate(value: float | None, numerator: int, denominator: int) -> str:
+    percentage = _format_percent(value)
+    return f"{percentage} ({numerator}/{denominator})"
+
+
+def _format_seconds(value: float | None) -> str:
+    return f"{value:.2f}" if value is not None else "N/A"
+
+
+def _format_tokens(value: float | None) -> str:
+    return f"{value:.1f}" if value is not None else "N/A"
 
 
 def _evaluate_question(
@@ -165,52 +182,85 @@ def _evaluate_question(
     }
 
 
-def _metrics(records: list[dict[str, Any]]) -> dict[str, float]:
-    labeled_retrieval = [record for record in records if record["expected_docs"]]
-    refusals = [record for record in records if not record["answerable"]]
+def _metrics(records: list[dict[str, Any]]) -> dict[str, int | float | None]:
+    successful = [record for record in records if not record["error"]]
+    errored_count = len(records) - len(successful)
+    labeled_retrieval = [
+        record for record in successful if record["expected_docs"]
+    ]
+    hit_at_5_count = sum(record["hit"] for record in labeled_retrieval)
+    all_expected_docs_hit_at_5_count = sum(
+        set(record["expected_docs"]).issubset(record["retrieved_docs"])
+        for record in labeled_retrieval
+    )
+    refusals = [
+        record for record in successful if not record["answerable"]
+    ]
     return {
+        "total_questions": len(records),
+        "successful_evaluations": len(successful),
+        "errored_evaluations": errored_count,
+        "coverage": len(successful) / len(records) if records else None,
         "hit_at_5": (
-            sum(record["hit"] for record in labeled_retrieval)
-            / len(labeled_retrieval)
+            hit_at_5_count / len(labeled_retrieval)
             if labeled_retrieval
-            else 0.0
+            else None
         ),
+        "hit_at_5_count": hit_at_5_count,
+        "all_expected_docs_hit_at_5": (
+            all_expected_docs_hit_at_5_count / len(labeled_retrieval)
+            if labeled_retrieval
+            else None
+        ),
+        "all_expected_docs_hit_at_5_count": all_expected_docs_hit_at_5_count,
+        "labeled_retrieval_questions": len(labeled_retrieval),
         "citation_correctness": (
-            sum(record["citation_correct"] for record in records) / len(records)
-            if records
-            else 0.0
+            sum(record["citation_correct"] for record in successful)
+            / len(successful)
+            if successful
+            else None
         ),
         "correct_refusal_rate": (
             sum(record["refusal_correct"] for record in refusals)
             / len(refusals)
             if refusals
-            else 0.0
+            else None
         ),
         "p50_seconds": _percentile(
-            [record["latency_seconds"] for record in records],
+            [record["latency_seconds"] for record in successful],
             0.50,
         ),
         "p95_seconds": _percentile(
-            [record["latency_seconds"] for record in records],
+            [record["latency_seconds"] for record in successful],
             0.95,
         ),
         "tokens_per_question": (
-            sum(record["tokens"] for record in records) / len(records)
-            if records
-            else 0.0
+            sum(record["tokens"] for record in successful) / len(successful)
+            if successful
+            else None
         ),
     }
 
 
-def _failure_explanation(record: dict[str, Any]) -> str:
-    missing = set(record["expected_docs"]) - set(record["retrieved_docs"])
-    if missing:
-        return f"Expected source(s) missed in top five: {', '.join(sorted(missing))}."
-    if not record["citation_correct"]:
-        return "Retrieved evidence was not cited correctly or the answerability label was mishandled."
-    if not record["conflict_correct"]:
-        return "The answer did not report the expected conflict state."
-    return "This labeled hard case passed; review it for robustness."
+def _failure_categories(record: dict[str, Any]) -> list[str]:
+    expected_docs = set(record["expected_docs"])
+    retrieved_docs = set(record["retrieved_docs"])
+    cited_docs = set(record["cited_docs"])
+    answerable = record["answerable"]
+    categories = []
+
+    if expected_docs and not expected_docs.issubset(retrieved_docs):
+        categories.append("retrieval miss")
+    if (
+        (answerable and cited_docs != expected_docs)
+        or (not answerable and bool(cited_docs))
+    ):
+        categories.append("citation error")
+    if record["abstained"] != (not answerable):
+        categories.append("incorrect abstention")
+    if record["conflict"] != record["expected_conflict"]:
+        categories.append("incorrect conflict classification")
+    return categories
 
 
 def build_report(
@@ -219,14 +269,39 @@ def build_report(
     model_name: str | None = None,
 ) -> str:
     summaries = {method: _metrics(records) for method, records in results.items()}
-    best_method = min(
-        METHODS,
-        key=lambda method: (
-            -summaries[method]["citation_correctness"],
-            -summaries[method]["correct_refusal_rate"],
-            -summaries[method]["hit_at_5"],
-            summaries[method]["p95_seconds"],
-        ),
+    rankable_methods = [
+        method
+        for method in METHODS
+        if summaries[method]["citation_correctness"] is not None
+    ]
+    best_method = (
+        min(
+            rankable_methods,
+            key=lambda method: (
+                -(
+                    summaries[method]["citation_correctness"]
+                    if summaries[method]["citation_correctness"] is not None
+                    else -1.0
+                ),
+                -(
+                    summaries[method]["correct_refusal_rate"]
+                    if summaries[method]["correct_refusal_rate"] is not None
+                    else -1.0
+                ),
+                -(
+                    summaries[method]["hit_at_5"]
+                    if summaries[method]["hit_at_5"] is not None
+                    else -1.0
+                ),
+                (
+                    summaries[method]["p95_seconds"]
+                    if summaries[method]["p95_seconds"] is not None
+                    else math.inf
+                ),
+            ),
+        )
+        if rankable_methods
+        else None
     )
     if model_name is None:
         model_name = (
@@ -234,36 +309,75 @@ def build_report(
             if provider == "gemini"
             else settings.openrouter_model
         )
-    winner = summaries[best_method]
     lines = [
         "# DocGuard Evaluation",
         "",
         f"Provider: `{provider}`. Model: `{model_name}`. "
         "This run uses synthetic documents and questions.",
         "",
-        "| Retrieval | Hit@5 | Citation correctness | Correct refusal | p50 latency (s) | p95 latency (s) | Tokens/question |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Retrieval | Questions | Successful | Errored | Coverage | Hit@5 (hits/eligible) | All expected docs hit@5 (complete/eligible) | Citation correctness | Correct refusal | p50 latency (s) | p95 latency (s) | Tokens/question |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for method in METHODS:
         metrics = summaries[method]
+        hit_at_5 = _format_rate(
+            metrics["hit_at_5"],
+            metrics["hit_at_5_count"],
+            metrics["labeled_retrieval_questions"],
+        )
+        all_expected_docs_hit_at_5 = _format_rate(
+            metrics["all_expected_docs_hit_at_5"],
+            metrics["all_expected_docs_hit_at_5_count"],
+            metrics["labeled_retrieval_questions"],
+        )
         lines.append(
-            f"| {method} | {metrics['hit_at_5']:.1%} | "
-            f"{metrics['citation_correctness']:.1%} | "
-            f"{metrics['correct_refusal_rate']:.1%} | "
-            f"{metrics['p50_seconds']:.2f} | {metrics['p95_seconds']:.2f} | "
-            f"{metrics['tokens_per_question']:.1f} |"
+            f"| {method} | {metrics['total_questions']} | "
+            f"{metrics['successful_evaluations']} | "
+            f"{metrics['errored_evaluations']} | "
+            f"{_format_percent(metrics['coverage'])} | "
+            f"{hit_at_5} | "
+            f"{all_expected_docs_hit_at_5} | "
+            f"{_format_percent(metrics['citation_correctness'])} | "
+            f"{_format_percent(metrics['correct_refusal_rate'])} | "
+            f"{_format_seconds(metrics['p50_seconds'])} | "
+            f"{_format_seconds(metrics['p95_seconds'])} | "
+            f"{_format_tokens(metrics['tokens_per_question'])} |"
         )
     lines.extend([
         "",
-        "Selection rule: citation correctness, then correct refusal rate, "
-        "then Hit@5, then lower p95 latency; "
-        f"winner: **{best_method}** "
-        f"(citation correctness {winner['citation_correctness']:.1%}, "
-        f"correct refusal rate {winner['correct_refusal_rate']:.1%}, "
-        f"Hit@5 {winner['hit_at_5']:.1%}, "
-        f"p95 latency {winner['p95_seconds']:.2f} s).",
-        "",
+        "Coverage is successful evaluations divided by total questions. "
+        "Quality metrics use successful evaluations only; Hit@5 uses "
+        "whether any expected document was retrieved. All expected docs "
+        "hit@5 requires every expected document to be retrieved. Both Hit@5 "
+        "metrics use successfully evaluated questions with expected documents "
+        "as their denominator; hit or complete count / eligible count is shown. "
+        "Correct refusal uses successfully evaluated unanswerable questions. "
+        "Latency and tokens/question also use successful evaluations. "
+        "Metrics without a valid denominator are shown as N/A.",
     ])
+    if best_method is None:
+        lines.extend([
+            "",
+            "Selection rule: citation correctness, then correct refusal rate, "
+            "then Hit@5, then lower p95 latency; "
+            "winner: **N/A** (no successful evaluations).",
+            "",
+        ])
+    else:
+        winner = summaries[best_method]
+        lines.extend([
+            "",
+            "Selection rule: citation correctness, then correct refusal rate, "
+            "then Hit@5, then lower p95 latency; "
+            f"winner: **{best_method}** "
+            f"(citation correctness "
+            f"{_format_percent(winner['citation_correctness'])}, "
+            f"correct refusal rate "
+            f"{_format_percent(winner['correct_refusal_rate'])}, "
+            f"Hit@5 {_format_percent(winner['hit_at_5'])}, "
+            f"p95 latency {_format_seconds(winner['p95_seconds'])} s).",
+            "",
+        ])
 
     errored = [
         (method, record)
@@ -282,27 +396,36 @@ def build_report(
         lines.append("None.")
     lines.append("")
 
-    records = results[best_method]
-    eligible_records = [record for record in records if not record["error"]]
-    failures = [
-        record
-        for record in eligible_records
-        if not record["citation_correct"] or not record["hit"]
-    ]
-    if len(failures) < 5:
-        failures.extend(
+    lines.extend(["## Failures to inspect", ""])
+    if best_method is None:
+        lines.append("Found 0 failures.")
+    else:
+        failures = [
             record
-            for record in eligible_records
-            if record not in failures
-        )
-    lines.extend(["## Five cases to inspect", ""])
-    for record in failures[:5]:
-        lines.append(
-            f"- **{record['question_id']}** ({record['question']}) "
-            f"Expected: {record['expected_docs'] or 'no supporting document'}; "
-            f"retrieved: {record['retrieved_docs']}; cited: {record['cited_docs']}. "
-            f"{_failure_explanation(record)}"
-        )
+            for record in results[best_method]
+            if not record["error"]
+            and _failure_categories(record)
+        ]
+        if not failures:
+            lines.append("Found 0 failures.")
+        else:
+            if len(failures) < 5:
+                lines.append(
+                    f"Found {len(failures)} failure(s); showing all."
+                )
+            else:
+                lines.append(
+                    f"Found {len(failures)} failure(s); showing the first five."
+                )
+        for record in failures[:5]:
+            expected_docs = record["expected_docs"] or []
+            lines.append(
+                f"- **{record['question_id']}** ({record['question']}) "
+                f"Expected docs: {expected_docs}; "
+                f"retrieved docs: {record['retrieved_docs']}; "
+                f"cited docs: {record['cited_docs']}; "
+                f"failure category: {', '.join(_failure_categories(record))}."
+            )
     lines.append("")
     return "\n".join(lines)
 

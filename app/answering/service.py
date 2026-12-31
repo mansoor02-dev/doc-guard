@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 
 from pydantic import BaseModel, StrictBool, StrictInt, StrictStr, ValidationError
@@ -49,6 +50,13 @@ class AnswerResult:
     retrieval_method: RetrievalMethod
     prompt_tokens: int
     completion_tokens: int
+    retrieved_passage_count: int
+    retrieved_document_count: int
+    citation_count: int
+    cited_document_count: int
+    retrieval_time_ms: float
+    generation_time_ms: float
+    total_time_ms: float
 
 
 def _validate_answer(text: str, passages: list[Passage]) -> GeneratedAnswer:
@@ -104,7 +112,10 @@ def answer_question(
     retrieval_method: RetrievalMethod = "hybrid",
     top_k: int = 5,
 ) -> AnswerResult:
+    total_start = time.perf_counter()
+    retrieval_start = time.perf_counter()
     passages = search(question, retrieval_method, top_k)
+    retrieval_time_ms = (time.perf_counter() - retrieval_start) * 1000
     selected_provider = provider or settings.llm_provider
     if not passages:
         return AnswerResult(
@@ -117,19 +128,31 @@ def answer_question(
             retrieval_method=retrieval_method,
             prompt_tokens=0,
             completion_tokens=0,
+            retrieved_passage_count=0,
+            retrieved_document_count=0,
+            citation_count=0,
+            cited_document_count=0,
+            retrieval_time_ms=retrieval_time_ms,
+            generation_time_ms=0,
+            total_time_ms=(time.perf_counter() - total_start) * 1000,
         )
 
     llm_provider: LLMProvider = create_provider(selected_provider)
+    generation_start = time.perf_counter()
     generation: Generation = llm_provider.generate(
         SYSTEM_PROMPT,
         _user_prompt(question, passages),
     )
+    generation_time_ms = (time.perf_counter() - generation_start) * 1000
     answer = _validate_answer(generation.text, passages)
     passage_by_id = {passage.chunk_id: passage for passage in passages}
     citations = [
         passage_by_id[citation_id]
         for citation_id in answer.citation_ids
     ]
+    retrieved_document_count = len({passage.document_id for passage in passages})
+    cited_document_count = len({passage.document_id for passage in citations})
+    total_time_ms = (time.perf_counter() - total_start) * 1000
     return AnswerResult(
         answer=NO_ANSWER if answer.abstained else answer.answer,
         citations=citations,
@@ -140,4 +163,11 @@ def answer_question(
         retrieval_method=retrieval_method,
         prompt_tokens=generation.prompt_tokens,
         completion_tokens=generation.completion_tokens,
+        retrieved_passage_count=len(passages),
+        retrieved_document_count=retrieved_document_count,
+        citation_count=len(citations),
+        cited_document_count=cited_document_count,
+        retrieval_time_ms=retrieval_time_ms,
+        generation_time_ms=generation_time_ms,
+        total_time_ms=total_time_ms,
     )
