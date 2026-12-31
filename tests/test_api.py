@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import db
+from app.api import documents as documents_api
 from app.answering import service
 from app.main import app
 
@@ -66,10 +67,74 @@ def test_upload_returns_job_id(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert response.status_code == 202
     assert response.json() == {"job_id": str(JOB_ID)}
+    assert "VALUES (%s, %s, 'queued')" in pool.connection_instance.query
     assert pool.connection_instance.parameters == (
         "policy.txt",
         b"Retention is 30 days.",
     )
+
+
+@pytest.mark.parametrize(
+    ("states", "expected_events"),
+    [
+        (
+            [
+                ("queued", "queued", None),
+                ("parsing", "running", None),
+                ("indexing", "running", None),
+                ("done", "done", None),
+            ],
+            ["data: queued", "data: parsing", "data: indexing", "data: done"],
+        ),
+        (
+            [
+                ("queued", "queued", None),
+                ("parsing", "running", None),
+                ("failed", "failed", "invalid PDF"),
+            ],
+            [
+                "data: queued",
+                "data: parsing",
+                "data: failed",
+                'event: ingestion-error\ndata: {"error": "invalid PDF"}',
+            ],
+        ),
+    ],
+)
+def test_job_events_stream_stage_changes_and_terminal_state(
+    monkeypatch: pytest.MonkeyPatch,
+    states: list[tuple[str, str, str | None]],
+    expected_events: list[str],
+) -> None:
+    pool = FakePool()
+    monkeypatch.setattr(db, "pool", pool)
+    state_iter = iter(states)
+    monkeypatch.setattr(
+        documents_api,
+        "_get_job_state",
+        lambda _job_id: next(state_iter, None),
+    )
+    monkeypatch.setattr(documents_api.time, "sleep", lambda _seconds: None)
+
+    with TestClient(app) as client:
+        response = client.get(f"/jobs/{JOB_ID}/events")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    for event in expected_events:
+        assert event in response.text
+
+
+def test_job_events_returns_404_for_unknown_job(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(db, "pool", FakePool())
+    monkeypatch.setattr(documents_api, "_get_job_state", lambda _job_id: None)
+
+    with TestClient(app) as client:
+        response = client.get(f"/jobs/{JOB_ID}/events")
+
+    assert response.status_code == 404
 
 
 def test_ask_returns_existing_fields_and_metrics(

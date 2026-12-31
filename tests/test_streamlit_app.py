@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -160,6 +161,93 @@ def test_missing_evaluation_artifacts_are_reported_as_unavailable(
     assert artifacts is None
 
 
+def test_evaluation_artifacts_with_matching_run_metadata_are_accepted() -> None:
+    results = {
+        "run_id": "run-123",
+        "run_timestamp": "2026-12-31T10:00:00.123456Z",
+        "results": {},
+    }
+    report = (
+        "Run ID: `run-123`\n"
+        "Run timestamp: `2026-12-31T10:00:00.123456Z`\n"
+    )
+
+    assert streamlit_app._evaluation_artifact_warning(results, report) is None
+
+
+def test_legacy_evaluation_artifacts_without_run_metadata_are_not_combined() -> None:
+    warning = streamlit_app._evaluation_artifact_warning(
+        {"keyword": []},
+        "Legacy evaluation report",
+    )
+
+    assert warning is not None
+    assert "cannot be verified as the same run" in warning
+
+
+def test_evaluation_artifacts_with_different_run_ids_are_rejected() -> None:
+    results = {
+        "run_id": "run-json",
+        "run_timestamp": "2026-12-31T10:00:00.123456Z",
+    }
+    report = (
+        "Run ID: `run-markdown`\n"
+        "Run timestamp: `2026-12-31T10:00:00.123456Z`\n"
+    )
+
+    warning = streamlit_app._evaluation_artifact_warning(results, report)
+
+    assert warning is not None
+    assert "run IDs differ" in warning
+
+
+def test_evaluation_artifacts_with_different_timestamps_are_rejected() -> None:
+    results = {
+        "run_id": "run-123",
+        "run_timestamp": "2026-12-31T10:00:00.123456Z",
+    }
+    report = (
+        "Run ID: `run-123`\n"
+        "Run timestamp: `2026-12-31T10:01:00.123456Z`\n"
+    )
+
+    warning = streamlit_app._evaluation_artifact_warning(results, report)
+
+    assert warning is not None
+    assert "timestamps differ" in warning
+
+
+def test_evaluation_ui_warns_and_skips_mismatched_artifacts(
+    monkeypatch,
+) -> None:
+    results = {
+        "run_id": "run-json",
+        "run_timestamp": "2026-12-31T10:00:00.123456Z",
+        "results": {},
+    }
+    report = (
+        "Run ID: `run-markdown`\n"
+        "Run timestamp: `2026-12-31T10:00:00.123456Z`\n"
+    )
+    fake_st = SimpleNamespace(
+        selectbox=Mock(return_value="Gemini"),
+        warning=Mock(),
+        session_state={},
+        button=Mock(return_value=False),
+    )
+    monkeypatch.setattr(streamlit_app, "st", fake_st)
+    monkeypatch.setattr(
+        streamlit_app,
+        "_load_evaluation_artifacts",
+        lambda: (results, report),
+    )
+
+    streamlit_app._render_evaluation()
+
+    assert fake_st.warning.call_count == 2
+    assert "run IDs differ" in fake_st.warning.call_args.args[0]
+
+
 def test_evaluation_command_uses_current_python_and_provider() -> None:
     assert streamlit_app._evaluation_command("openrouter") == [
         streamlit_app.sys.executable,
@@ -227,10 +315,18 @@ def test_evaluation_succeeds_when_both_output_files_exist(
     tmp_path,
 ) -> None:
     (tmp_path / "eval").mkdir()
-    (tmp_path / "eval" / "results.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "eval" / "results.json").write_text(
+        json.dumps({
+            "run_id": "run-123",
+            "run_timestamp": "2026-12-31T10:00:00.123456Z",
+            "results": {},
+        }),
+        encoding="utf-8",
+    )
     (tmp_path / "docs").mkdir()
     (tmp_path / "docs" / "evaluation_report.md").write_text(
-        "report",
+        "Run ID: `run-123`\n"
+        "Run timestamp: `2026-12-31T10:00:00.123456Z`\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(

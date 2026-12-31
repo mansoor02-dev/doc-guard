@@ -1,10 +1,13 @@
 import sys
 from contextlib import contextmanager
 from hashlib import sha256
+from io import BytesIO
 from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from app import worker
 from app.ingestion import pipeline
@@ -13,6 +16,59 @@ from app.ingestion import pipeline
 JOB_ID = UUID("00000000-0000-0000-0000-000000000001")
 DOCUMENT_ID = UUID("00000000-0000-0000-0000-000000000002")
 LEASE = UUID("00000000-0000-0000-0000-000000000003")
+
+
+def _pdf_with_text(text: str) -> bytes:
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=612, height=792)
+    font = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        }
+    )
+    page[NameObject("/Resources")] = DictionaryObject(
+        {
+            NameObject("/Font"): DictionaryObject(
+                {NameObject("/F1"): writer._add_object(font)}
+            )
+        }
+    )
+    stream = DecodedStreamObject()
+    stream.set_data(f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode())
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    output = BytesIO()
+    writer.write(output)
+    return output.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("file_name", "content", "expected_text"),
+    [
+        (
+            "policy.md",
+            b"# Policy\nKeep records for 30 days.",
+            "# Policy\nKeep records for 30 days.",
+        ),
+        ("policy.txt", b"Keep records for 30 days.", "Keep records for 30 days."),
+        (
+            "policy.pdf",
+            _pdf_with_text("Keep records for 30 days."),
+            "Keep records for 30 days.",
+        ),
+    ],
+)
+def test_parse_supported_document_formats(
+    file_name: str,
+    content: bytes,
+    expected_text: str,
+) -> None:
+    pages = pipeline.parse(file_name, content)
+
+    assert len(pages) == 1
+    assert pages[0].page_number == 1
+    assert expected_text in pages[0].text
 
 
 def test_load_model_passes_hf_token_and_uses_cache(
@@ -171,8 +227,63 @@ def test_new_version_replaces_document_and_chunks(
     assert pool.connection_instance.updates
     assert pool.connection_instance.updates[0][0] == 2
     assert pool.connection_instance.updates[0][1] == sha256(new_content).hexdigest()
+    assert any(
+        "DELETE FROM chunks WHERE document_id = %s" in query
+        for query in pool.connection_instance.queries
+    )
     assert pool.connection_instance.executed_chunks[0][0] == DOCUMENT_ID
     assert pool.connection_instance.executed_chunks[0][1] == 2
+
+
+@pytest.mark.parametrize("should_fail", [False, True])
+def test_process_records_terminal_job_status(
+    monkeypatch: pytest.MonkeyPatch,
+    should_fail: bool,
+) -> None:
+    job = {"id": JOB_ID, "lease_token": LEASE}
+    statuses: list[tuple[str, str | None, UUID | None]] = []
+
+    class ContextLease:
+        def __enter__(self) -> "ContextLease":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            pass
+
+        def ensure_owned(self) -> None:
+            pass
+
+    def process_owned(_job: dict[str, object], _lease: object) -> None:
+        if should_fail:
+            raise ValueError("parse failed")
+
+    def record_status(
+        _job_id: UUID,
+        status: str,
+        error: str | None = None,
+        lease_token: UUID | None = None,
+    ) -> bool:
+        statuses.append((status, error, lease_token))
+        return True
+
+    monkeypatch.setattr(worker, "_claim_job", lambda _job_id: job)
+    monkeypatch.setattr(worker, "_LeaseRenewer", lambda *_args: ContextLease())
+    monkeypatch.setattr(worker, "_process_owned", process_owned)
+    monkeypatch.setattr(worker, "set_status", record_status)
+
+    if should_fail:
+        with pytest.raises(ValueError, match="parse failed"):
+            worker.process({"id": JOB_ID})
+    else:
+        worker.process({"id": JOB_ID})
+
+    assert statuses == [
+        (
+            "failed" if should_fail else "done",
+            "parse failed" if should_fail else None,
+            LEASE,
+        )
+    ]
 
 
 def _process_with_stubs(

@@ -1,7 +1,7 @@
 # DocGuard
 
 DocGuard is a FastAPI document Q&A service. It accepts PDF, Markdown, and TXT
-files up to 10 MB, ingests them in a background worker, and answers questions
+files up to 10 MiB, ingests them in a background worker, and answers questions
 with citations from retrieved passages. PostgreSQL and pgvector store jobs,
 documents, chunks, and embeddings.
 
@@ -35,9 +35,12 @@ flowchart LR
 - **FastAPI** accepts uploads, exposes job-stage events, lists/deletes
   documents, and serves `/ask`.
 - **Worker** claims queued jobs, parses supported files, chunks each page,
-  computes local embeddings, and indexes them. Changed content under the same
-  filename replaces the prior chunks and increments the version.
-- **Compose worker count** the stack starts one ingestion worker process.
+  computes local embeddings, and indexes them. Jobs use renewable leases and
+  are retried up to three attempts. Changed content under the same filename
+  replaces the prior chunks transactionally and increments the version.
+- **Compose worker count** the default stack starts one ingestion worker
+  process. The worker claims jobs with database locking and leases, but the
+  Compose stack does not configure or benchmark multiple workers.
 - **PostgreSQL + pgvector** stores job payloads/status, document metadata,
   searchable text, and vectors. Keyword search uses PostgreSQL full-text
   search; vector search uses cosine distance; hybrid combines ranks.
@@ -90,30 +93,36 @@ uv run streamlit run streamlit_app.py
 
 ## Behavior and limits
 
-- Ingestion extracts PDF text (not scanned-image OCR); Markdown and TXT are
-  UTF-8. Re-uploading unchanged content under the same filename is a duplicate;
+- Ingestion accepts `.pdf`, `.md`, and `.txt` files up to 10 MiB. PDF text is
+  extracted in layout mode (not scanned-image OCR); Markdown and TXT are UTF-8.
+  Re-uploading unchanged content under the same filename is a duplicate;
   changed content replaces chunks and increments the version. Previous versions
   are not retained.
-- Chunks are split per page at a 512-character target with 100-character
-  overlap. This retains page citations and avoids crossing page boundaries;
-  overlap repeats context and increases stored chunks, while fixed character
-  sizes can split semantic units.
+- Each page is split independently with a 512-character chunk size and
+  100-character overlap. This retains page citations and avoids crossing page
+  boundaries; overlap repeats context and increases stored chunks, while
+  character-based boundaries can split semantic units.
 - Search supports PostgreSQL keyword, pgvector vector, and hybrid retrieval.
-  The API currently defaults to hybrid. The measured
-  `docs/evaluation_report.md` selects vector retrieval by its stated
-  citation-correctness-first rule.
-- Answers without retrieved evidence abstain without calling the LLM. Citations
-  are validated against retrieved passage IDs. Search spans all documents;
-  document-specific filters and user/tenant isolation are not implemented.
+  The API defaults to hybrid and returns up to five passages by default
+  (configurable up to 20). Vector results below the configured similarity
+  threshold (default `0.35`) are filtered; hybrid fuses keyword and accepted
+  vector ranks. The checked-in evaluation report is historical, not a current
+  method recommendation.
+- Citations must be unique IDs from retrieved passages. A non-abstained answer
+  must include text and at least one citation; conflicts must cite passages
+  from at least two distinct documents. Abstentions must have no citations and
+  no conflict. If retrieval returns no passages, the service abstains without
+  calling the LLM; the LLM may also abstain when evidence is insufficient.
+  Search spans all documents; document-specific filters and user/tenant
+  isolation are not implemented.
 - Re-uploading the same filename is a separate queued ingestion job, not a
   transactional sequence guarantee across overlapping workers. There is no
   cross-job completion ordering: an older queued version can finish after a
   newer one.
 - This MVP cuts scanned-image OCR, document-specific search filters,
-  user/tenant isolation, retained historical document versions, paginated
-  document listing, and multi-worker ingestion. The default Compose stack also
-  stores uploaded bytes and queued job state in PostgreSQL, so the queue is not
-  separated from the database.
+  user/tenant isolation, retained historical document versions, and paginated
+  document listing. The default Compose stack stores uploaded bytes and queued
+  job state in PostgreSQL, so the queue is not separated from the database.
 
 See [docs/design_note.md](docs/design_note.md) for retrieval trade-offs, deferred
 scope, and scale considerations.

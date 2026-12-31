@@ -1,24 +1,32 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
+import os
+import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
+from psycopg.conninfo import make_conninfo
+from psycopg_pool import ConnectionPool
+
+from app import db, worker
 from app.answering import answer_question
 from app.config import settings
 from app.llm.client import LLMError, LLMRateLimitError, Provider
 from app.worker import process, set_status
-from app.db import pool
 
 
 ROOT = Path(__file__).resolve().parents[1]
 CORPUS_DIR = ROOT / "eval" / "corpus"
 QUESTIONS_FILE = ROOT / "eval" / "questions.jsonl"
 RESULTS_FILE = ROOT / "eval" / "results.json"
+REPORT_FILE = ROOT / "docs" / "evaluation_report.md"
+EVALUATION_SCHEMA = "docguard_eval"
 METHODS = ("keyword", "vector", "hybrid")
 QUESTION_INTERVAL_SECONDS = 7
 RATE_LIMIT_RETRY_SECONDS = 60
@@ -40,19 +48,92 @@ def load_questions() -> list[dict[str, Any]]:
     return questions
 
 
+def _create_evaluation_pool() -> ConnectionPool:
+    bootstrap_pool = ConnectionPool(conninfo=settings.database_url, open=False)
+    bootstrap_pool.open()
+    try:
+        with bootstrap_pool.connection() as connection:
+            connection.execute(
+                f"CREATE SCHEMA IF NOT EXISTS {EVALUATION_SCHEMA}"
+            )
+            connection.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {EVALUATION_SCHEMA}.jobs (
+                    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                    status TEXT DEFAULT 'queued' NOT NULL,
+                    attempts INT DEFAULT 0 NOT NULL,
+                    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+                    locked_at TIMESTAMPTZ,
+                    lease_token UUID,
+                    file_name TEXT NOT NULL,
+                    content BYTEA NOT NULL,
+                    stage TEXT DEFAULT 'queued',
+                    error TEXT
+                )
+                """
+            )
+            connection.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {EVALUATION_SCHEMA}.documents (
+                    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                    name TEXT UNIQUE NOT NULL,
+                    version INT,
+                    content_hash TEXT
+                )
+                """
+            )
+            connection.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {EVALUATION_SCHEMA}.chunks (
+                    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                    document_id UUID NOT NULL
+                        REFERENCES {EVALUATION_SCHEMA}.documents(id)
+                        ON DELETE CASCADE,
+                    version INT NOT NULL,
+                    chunk_index INT NOT NULL,
+                    page INT,
+                    text TEXT NOT NULL,
+                    embedding public.vector(384) NOT NULL,
+                    UNIQUE(document_id, chunk_index),
+                    tsv tsvector GENERATED ALWAYS AS
+                        (to_tsvector('english', text)) STORED
+                )
+                """
+            )
+            connection.execute(
+                f"""
+                CREATE INDEX IF NOT EXISTS eval_chunks_tsv_idx
+                ON {EVALUATION_SCHEMA}.chunks USING GIN (tsv)
+                """
+            )
+            connection.execute(
+                f"""
+                CREATE INDEX IF NOT EXISTS eval_chunks_embedding_hnsw_idx
+                ON {EVALUATION_SCHEMA}.chunks
+                USING hnsw (embedding public.vector_cosine_ops)
+                """
+            )
+    finally:
+        bootstrap_pool.close()
+
+    conninfo = make_conninfo(
+        settings.database_url,
+        options=f"-c search_path={EVALUATION_SCHEMA},public",
+    )
+    return ConnectionPool(conninfo=conninfo, open=False)
+
+
 def index_corpus() -> None:
+    with db.pool.connection() as connection:
+        with connection.transaction():
+            connection.execute(
+                f"DELETE FROM {EVALUATION_SCHEMA}.documents"
+            )
+            connection.execute(f"DELETE FROM {EVALUATION_SCHEMA}.jobs")
+
     for path in sorted(CORPUS_DIR.glob("*.md")):
         content = path.read_bytes()
-        content_hash = hashlib.sha256(content).hexdigest()
-        with pool.connection() as connection:
-            existing = connection.execute(
-                "SELECT content_hash FROM documents WHERE name = %s",
-                (path.name,),
-            ).fetchone()
-        if existing is not None and existing[0] == content_hash:
-            continue
-
-        with pool.connection() as connection:
+        with db.pool.connection() as connection:
             job_id = connection.execute(
                 """
                 INSERT INTO jobs (file_name, content, status)
@@ -196,11 +277,18 @@ def _metrics(records: list[dict[str, Any]]) -> dict[str, int | float | None]:
     refusals = [
         record for record in successful if not record["answerable"]
     ]
+    citation_correct_count = sum(
+        record["citation_correct"] for record in successful
+    )
+    correct_refusal_count = sum(
+        record["refusal_correct"] for record in refusals
+    )
     return {
         "total_questions": len(records),
         "successful_evaluations": len(successful),
         "errored_evaluations": errored_count,
         "coverage": len(successful) / len(records) if records else None,
+        "successful_unanswerable_questions": len(refusals),
         "hit_at_5": (
             hit_at_5_count / len(labeled_retrieval)
             if labeled_retrieval
@@ -215,17 +303,17 @@ def _metrics(records: list[dict[str, Any]]) -> dict[str, int | float | None]:
         "all_expected_docs_hit_at_5_count": all_expected_docs_hit_at_5_count,
         "labeled_retrieval_questions": len(labeled_retrieval),
         "citation_correctness": (
-            sum(record["citation_correct"] for record in successful)
-            / len(successful)
+            citation_correct_count / len(successful)
             if successful
             else None
         ),
+        "citation_correct_count": citation_correct_count,
         "correct_refusal_rate": (
-            sum(record["refusal_correct"] for record in refusals)
-            / len(refusals)
+            correct_refusal_count / len(refusals)
             if refusals
             else None
         ),
+        "correct_refusal_count": correct_refusal_count,
         "p50_seconds": _percentile(
             [record["latency_seconds"] for record in successful],
             0.50,
@@ -247,19 +335,35 @@ def _failure_categories(record: dict[str, Any]) -> list[str]:
     retrieved_docs = set(record["retrieved_docs"])
     cited_docs = set(record["cited_docs"])
     answerable = record["answerable"]
+    abstained = record["abstained"]
     categories = []
 
     if expected_docs and not expected_docs.issubset(retrieved_docs):
-        categories.append("retrieval miss")
+        missing_docs = sorted(expected_docs - retrieved_docs)
+        categories.append(
+            f"retrieval miss (missing expected docs: {missing_docs})"
+        )
     if (
-        (answerable and cited_docs != expected_docs)
+        (answerable and not abstained and cited_docs != expected_docs)
         or (not answerable and bool(cited_docs))
     ):
-        categories.append("citation error")
-    if record["abstained"] != (not answerable):
-        categories.append("incorrect abstention")
+        categories.append(
+            f"citation error (expected citations: {sorted(expected_docs)}; "
+            f"found: {sorted(cited_docs)})"
+        )
+    if abstained != (not answerable):
+        expected_action = "abstain" if not answerable else "answer"
+        actual_action = "abstained" if abstained else "answered"
+        categories.append(
+            f"incorrect abstention (expected to {expected_action}; "
+            f"evaluation {actual_action})"
+        )
     if record["conflict"] != record["expected_conflict"]:
-        categories.append("incorrect conflict classification")
+        categories.append(
+            "incorrect conflict handling "
+            f"(expected conflict: {record['expected_conflict']}; "
+            f"evaluation: {record['conflict']})"
+        )
     return categories
 
 
@@ -267,6 +371,8 @@ def build_report(
     results: dict[str, list[dict[str, Any]]],
     provider: Provider,
     model_name: str | None = None,
+    run_id: str | None = None,
+    run_timestamp: str | None = None,
 ) -> str:
     summaries = {method: _metrics(records) for method, records in results.items()}
     rankable_methods = [
@@ -298,6 +404,7 @@ def build_report(
                     if summaries[method]["p95_seconds"] is not None
                     else math.inf
                 ),
+                METHODS.index(method),
             ),
         )
         if rankable_methods
@@ -315,11 +422,24 @@ def build_report(
         f"Provider: `{provider}`. Model: `{model_name}`. "
         "This run uses synthetic documents and questions.",
         "",
-        "| Retrieval | Questions | Successful | Errored | Coverage | Hit@5 (hits/eligible) | All expected docs hit@5 (complete/eligible) | Citation correctness | Correct refusal | p50 latency (s) | p95 latency (s) | Tokens/question |",
+        "| Retrieval | Questions | Successful | Errored | Coverage (successful/total) | Hit@5 (hit/labeled) | All expected docs hit@5 (complete/labeled) | Citation correctness (correct/successful) | Correct refusal (correct/unanswerable successful) | p50 latency (s) | p95 latency (s) | Tokens/question |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
+    if run_id is not None or run_timestamp is not None:
+        if run_id is None or run_timestamp is None:
+            raise ValueError("Run ID and timestamp must be supplied together")
+        lines[2:2] = [
+            f"Run ID: `{run_id}`",
+            f"Run timestamp: `{run_timestamp}`",
+            "",
+        ]
     for method in METHODS:
         metrics = summaries[method]
+        coverage = _format_rate(
+            metrics["coverage"],
+            metrics["successful_evaluations"],
+            metrics["total_questions"],
+        )
         hit_at_5 = _format_rate(
             metrics["hit_at_5"],
             metrics["hit_at_5_count"],
@@ -330,15 +450,25 @@ def build_report(
             metrics["all_expected_docs_hit_at_5_count"],
             metrics["labeled_retrieval_questions"],
         )
+        citation_correctness = _format_rate(
+            metrics["citation_correctness"],
+            metrics["citation_correct_count"],
+            metrics["successful_evaluations"],
+        )
+        correct_refusal_rate = _format_rate(
+            metrics["correct_refusal_rate"],
+            metrics["correct_refusal_count"],
+            metrics["successful_unanswerable_questions"],
+        )
         lines.append(
             f"| {method} | {metrics['total_questions']} | "
             f"{metrics['successful_evaluations']} | "
             f"{metrics['errored_evaluations']} | "
-            f"{_format_percent(metrics['coverage'])} | "
+            f"{coverage} | "
             f"{hit_at_5} | "
             f"{all_expected_docs_hit_at_5} | "
-            f"{_format_percent(metrics['citation_correctness'])} | "
-            f"{_format_percent(metrics['correct_refusal_rate'])} | "
+            f"{citation_correctness} | "
+            f"{correct_refusal_rate} | "
             f"{_format_seconds(metrics['p50_seconds'])} | "
             f"{_format_seconds(metrics['p95_seconds'])} | "
             f"{_format_tokens(metrics['tokens_per_question'])} |"
@@ -351,15 +481,23 @@ def build_report(
         "hit@5 requires every expected document to be retrieved. Both Hit@5 "
         "metrics use successfully evaluated questions with expected documents "
         "as their denominator; hit or complete count / eligible count is shown. "
-        "Correct refusal uses successfully evaluated unanswerable questions. "
+        "Citation correctness divides correct citations by all successful "
+        "evaluations. Correct refusal divides correct refusals by successfully "
+        "evaluated unanswerable questions. "
         "Latency and tokens/question also use successful evaluations. "
         "Metrics without a valid denominator are shown as N/A.",
     ])
+    selection_rule = (
+        "Selection rule: citation correctness, then correct refusal rate, "
+        "then Hit@5, then lower p95 latency. Methods with no successful "
+        "citation evaluations are not rankable; at later criteria, N/A ranks "
+        "below any valid value. Exact ties follow method order: keyword, "
+        "vector, hybrid"
+    )
     if best_method is None:
         lines.extend([
             "",
-            "Selection rule: citation correctness, then correct refusal rate, "
-            "then Hit@5, then lower p95 latency; "
+            f"{selection_rule}; "
             "winner: **N/A** (no successful evaluations).",
             "",
         ])
@@ -367,8 +505,7 @@ def build_report(
         winner = summaries[best_method]
         lines.extend([
             "",
-            "Selection rule: citation correctness, then correct refusal rate, "
-            "then Hit@5, then lower p95 latency; "
+            f"{selection_rule}; "
             f"winner: **{best_method}** "
             f"(citation correctness "
             f"{_format_percent(winner['citation_correctness'])}, "
@@ -422,23 +559,33 @@ def build_report(
             lines.append(
                 f"- **{record['question_id']}** ({record['question']}) "
                 f"Expected docs: {expected_docs}; "
-                f"retrieved docs: {record['retrieved_docs']}; "
-                f"cited docs: {record['cited_docs']}; "
-                f"failure category: {', '.join(_failure_categories(record))}."
+                f"failure analysis: {', '.join(_failure_categories(record))}."
             )
     lines.append("")
     return "\n".join(lines)
 
 
-def run(provider: Provider) -> str:
+def run(
+    provider: Provider,
+    report_path: Path | None = None,
+) -> str:
+    run_id = str(uuid4())
+    run_timestamp = (
+        datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        .replace("+00:00", "Z")
+    )
     questions = load_questions()
-    pool.open()
+    application_pool = db.pool
+    application_worker_pool = worker.pool
+    evaluation_pool = _create_evaluation_pool()
     try:
+        evaluation_pool.open()
+        db.pool = evaluation_pool
+        worker.pool = evaluation_pool
         index_corpus()
         results: dict[str, list[dict[str, Any]]] = {
             method: [] for method in METHODS
         }
-        RESULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
         has_evaluated_question = False
         for method in METHODS:
             for question in questions:
@@ -448,19 +595,118 @@ def run(provider: Provider) -> str:
                 results[method].append(
                     _evaluate_question(question, method, provider)
                 )
-                RESULTS_FILE.write_text(
-                    json.dumps(results, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
                 has_evaluated_question = True
     finally:
-        pool.close()
+        db.pool = application_pool
+        worker.pool = application_worker_pool
+        evaluation_pool.close()
     model_name = (
         settings.gemini_model
         if provider == "gemini"
         else settings.openrouter_model
     )
-    return build_report(results, provider, model_name)
+    report = build_report(
+        results,
+        provider,
+        model_name,
+        run_id=run_id,
+        run_timestamp=run_timestamp,
+    )
+    result_document = {
+        "run_id": run_id,
+        "run_timestamp": run_timestamp,
+        "provider": provider,
+        "model": model_name,
+        "results": results,
+    }
+    _write_evaluation_outputs(
+        RESULTS_FILE,
+        report_path or REPORT_FILE,
+        result_document,
+        report,
+    )
+    return report
+
+
+def _write_evaluation_outputs(
+    results_path: Path,
+    report_path: Path,
+    result_document: dict[str, Any],
+    report: str,
+) -> None:
+    results_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    if results_path.resolve() == report_path.resolve():
+        raise ValueError("Evaluation JSON and report paths must be different")
+
+    outputs = (
+        (
+            results_path,
+            json.dumps(result_document, ensure_ascii=False, indent=2),
+        ),
+        (report_path, report),
+    )
+    previous_contents = {
+        path: path.read_bytes() if path.exists() else None
+        for path, _ in outputs
+    }
+    staged_paths: list[Path] = []
+    cleanup_paths: list[Path] = []
+    published_paths: list[Path] = []
+    try:
+        for path, content in outputs:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=path.parent,
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as staged:
+                staged_path = Path(staged.name)
+                staged_paths.append(staged_path)
+                cleanup_paths.append(staged_path)
+                staged.write(content)
+
+        try:
+            for staged_path, (path, _) in zip(staged_paths, outputs):
+                os.replace(staged_path, path)
+                published_paths.append(path)
+        except OSError as publish_error:
+            rollback_errors = []
+            for path in reversed(published_paths):
+                previous_content = previous_contents[path]
+                try:
+                    if previous_content is None:
+                        if path.exists():
+                            path.unlink()
+                    else:
+                        with tempfile.NamedTemporaryFile(
+                            mode="wb",
+                            dir=path.parent,
+                            prefix=f".{path.name}.",
+                            suffix=".restore",
+                            delete=False,
+                        ) as restore:
+                            restore_path = Path(restore.name)
+                            cleanup_paths.append(restore_path)
+                            restore.write(previous_content)
+                        os.replace(restore_path, path)
+                except OSError as rollback_error:
+                    rollback_errors.append(f"{path}: {rollback_error}")
+            if rollback_errors:
+                raise RuntimeError(
+                    "Could not publish evaluation outputs, and rollback "
+                    f"failed: {'; '.join(rollback_errors)}"
+                ) from publish_error
+            raise RuntimeError(
+                "Could not publish evaluation outputs; previous outputs "
+                "were restored"
+            ) from publish_error
+    finally:
+        for cleanup_path in cleanup_paths:
+            if cleanup_path.exists():
+                cleanup_path.unlink()
 
 
 def main() -> None:
@@ -476,9 +722,7 @@ def main() -> None:
         default=ROOT / "docs" / "evaluation_report.md",
     )
     arguments = parser.parse_args()
-    report = run(arguments.provider)
-    arguments.output.parent.mkdir(parents=True, exist_ok=True)
-    arguments.output.write_text(report, encoding="utf-8")
+    report = run(arguments.provider, arguments.output)
     print(report)
     print(f"\nReport written to {arguments.output}")
 

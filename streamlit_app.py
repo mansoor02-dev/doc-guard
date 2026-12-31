@@ -298,6 +298,48 @@ def _load_evaluation_artifacts(
     return results, report
 
 
+def _evaluation_artifact_warning(results: Any, report: str) -> str | None:
+    result_run_id = results.get("run_id") if isinstance(results, dict) else None
+    result_timestamp = (
+        results.get("run_timestamp") if isinstance(results, dict) else None
+    )
+    report_run_id = re.search(
+        r"^Run ID:\s*`([^`]+)`\s*$",
+        report,
+        re.MULTILINE,
+    )
+    report_timestamp = re.search(
+        r"^Run timestamp:\s*`([^`]+)`\s*$",
+        report,
+        re.MULTILINE,
+    )
+
+    if not all((
+        isinstance(result_run_id, str),
+        isinstance(result_timestamp, str),
+        report_run_id is not None,
+        report_timestamp is not None,
+    )):
+        return (
+            "Evaluation JSON and report cannot be verified as the same run: "
+            "a run ID or timestamp is missing. Run the evaluation again "
+            "before comparing these artifacts."
+        )
+
+    mismatches = []
+    if result_run_id != report_run_id.group(1):
+        mismatches.append("run IDs differ")
+    if result_timestamp != report_timestamp.group(1):
+        mismatches.append("timestamps differ")
+    if mismatches:
+        return (
+            "Evaluation JSON and report belong to different runs "
+            f"({', '.join(mismatches)}). Run the evaluation again before "
+            "comparing these artifacts."
+        )
+    return None
+
+
 def _evaluation_records(results: Any) -> dict[str, list[dict[str, Any]]]:
     if isinstance(results, dict) and isinstance(results.get("results"), (dict, list)):
         results = results["results"]
@@ -484,16 +526,35 @@ def _evaluation_metadata(report: str, results: Any) -> dict[str, str]:
         report,
         re.MULTILINE,
     )
+    report_run_id = re.search(
+        r"^Run ID:\s*`([^`]+)`\s*$",
+        report,
+        re.MULTILINE,
+    )
+    report_timestamp = re.search(
+        r"^Run timestamp:\s*`([^`]+)`\s*$",
+        report,
+        re.MULTILINE,
+    )
     metadata = {
         "provider": provider_model.group(1) if provider_model else "Unavailable",
         "model": provider_model.group(2) if provider_model else "Unavailable",
         "winner": selection.group(2) if selection else "Unavailable",
         "selection_rule": selection.group(1) if selection else "Unavailable",
+        "run_id": report_run_id.group(1) if report_run_id else "Unavailable",
+        "run_timestamp": (
+            report_timestamp.group(1) if report_timestamp else "Unavailable"
+        ),
     }
     if isinstance(results, dict):
         metadata["provider"] = results.get("provider", metadata["provider"])
         metadata["model"] = results.get("model", metadata["model"])
         metadata["winner"] = results.get("winner", metadata["winner"])
+        metadata["run_id"] = results.get("run_id", metadata["run_id"])
+        metadata["run_timestamp"] = results.get(
+            "run_timestamp",
+            metadata["run_timestamp"],
+        )
         metadata["selection_rule"] = results.get(
             "selection_rule",
             metadata["selection_rule"],
@@ -624,6 +685,12 @@ def _run_full_evaluation(
             "Evaluation exited successfully but expected output files are missing: "
             + ", ".join(missing_outputs)
         )
+    artifacts = _load_evaluation_artifacts(*expected_outputs)
+    if artifacts is None:
+        return "Evaluation exited successfully but its output files are unreadable."
+    mismatch = _evaluation_artifact_warning(*artifacts)
+    if mismatch:
+        return mismatch
     return None
 
 
@@ -656,10 +723,17 @@ def _render_evaluation() -> None:
         return
 
     raw_results, report = artifacts
+    mismatch = _evaluation_artifact_warning(raw_results, report)
+    if mismatch:
+        st.warning(mismatch)
+        return
     metadata = _evaluation_metadata(report, raw_results)
     st.write(f'**Provider:** {metadata["provider"]}  ·  **Model:** {metadata["model"]}')
     st.write(f'**Selected winner:** {metadata["winner"]}')
     st.write(f'**Selection rule:** {metadata["selection_rule"]}')
+    st.caption(
+        f"Run {metadata['run_id']} · {metadata['run_timestamp']}"
+    )
 
     records = _evaluation_records(raw_results)
     report_metrics = _evaluation_report_metrics(report)

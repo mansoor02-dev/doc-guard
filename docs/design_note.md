@@ -3,33 +3,42 @@
 ## Ingestion and chunking
 
 Uploads become queued jobs in PostgreSQL; the default Compose stack starts one
-worker, and that worker parses, chunks, embeds, and indexes jobs. PDF
-extraction uses layout mode; Markdown and TXT are decoded as UTF-8.
+worker, which claims jobs from the queue and parses, chunks, embeds, and indexes
+them. Claims use renewable five-minute leases, and jobs are retried up to three
+attempts before failing. The worker can claim jobs with database locking, but
+the default Compose stack does not configure or benchmark multiple workers.
+PDF extraction uses layout mode; Markdown and TXT are decoded as UTF-8.
 Scanned-image OCR is not supported. The worker uses local
 `BAAI/bge-small-en-v1.5` embeddings and stores normalized 384-dimensional
 vectors.
 
-Pages are split independently with a 512-character target and 100-character
-overlap. Keeping chunks within a page makes citations straightforward; overlap
-preserves nearby context at the cost of repeating text and embedding/storage
-work. Character-based boundaries do not guarantee semantic boundaries. The
-worker replaces changed content under the same filename transactionally; it
-does not preserve prior versions.
+Only `.pdf`, `.md`, and `.txt` files are accepted, with a 10 MiB upload limit.
+Pages are split independently with a 512-character chunk size and
+100-character overlap. Keeping chunks within a page makes citations
+straightforward; overlap preserves nearby context at the cost of repeating text
+and embedding/storage work. Character-based boundaries do not guarantee
+semantic boundaries. Re-uploading unchanged content under the same filename is
+a duplicate. The worker replaces changed content under the same filename
+transactionally and increments its version; it does not preserve prior versions.
 
 ## Retrieval and answer generation
 
 Keyword search uses PostgreSQL English full-text search; vector search uses
 pgvector cosine distance. Hybrid search fuses their ranks with reciprocal rank
 fusion. Vector results below `VECTOR_MIN_SIMILARITY` (default `0.35`) are
-filtered before fusion. The API currently defaults to hybrid, while the
-synthetic-corpus evaluation selects vector retrieval using its
-citation-correctness-first rule. Do not treat the default threshold or the
-evaluation winner as a calibrated production relevance boundary.
+filtered before fusion. The API defaults to hybrid, with five passages
+retrieved by default and a configurable limit of up to 20. The checked-in
+evaluation report records a historical result, not a current recommendation.
+Do not treat the default threshold or historical result as a calibrated
+production relevance boundary.
 
 The selected Gemini or OpenRouter provider receives retrieved evidence only.
-Answers are checked for valid JSON and citations to retrieved passages;
-conflicts require citations from distinct documents. With no evidence, the
-service abstains without an LLM call.
+Answers are checked for valid JSON, unique citations to retrieved passage IDs,
+and required answer/citation fields. A reported conflict must cite passages
+from at least two distinct documents. An abstention must have no citations and
+no conflict. If retrieval returns no passages, the service abstains without an
+LLM call; otherwise the model may abstain when the passages do not answer the
+question.
 
 ## Deferred scope and limits
 
@@ -37,8 +46,9 @@ The MVP deliberately cuts scanned-image OCR, document-specific search filters,
 user/tenant isolation, and historical document versions. The queue is a
 PostgreSQL table in the default Compose stack with one worker, and uploaded
 bytes are stored in each job row. The API lists all documents without
-pagination. These choices keep the MVP small but are not a production scaling
-strategy.
+pagination. The worker uses leases and database locking to claim jobs, but
+multiple-worker deployment and throughput are not configured or benchmarked.
+These choices keep the MVP small but are not a production scaling strategy.
 
 Jobs are not globally serialized with respect to completion order. Re-uploading
 a filename creates another job and replaces the indexed content when processed;
