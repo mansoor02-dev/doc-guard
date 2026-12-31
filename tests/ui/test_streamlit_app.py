@@ -5,6 +5,33 @@ from unittest.mock import Mock
 import streamlit_app
 
 
+def test_chat_submission_appends_turn_and_reruns(monkeypatch) -> None:
+    result = {
+        "answer": "Retention is 30 days.",
+        "abstained": False,
+        "conflict": False,
+        "citations": [],
+        "metrics": {},
+        "usage": {},
+    }
+    rerun = Mock()
+    fake_st = SimpleNamespace(
+        session_state=SimpleNamespace(conversation=[]),
+        rerun=rerun,
+        error=Mock(),
+    )
+    monkeypatch.setattr(streamlit_app, "st", fake_st)
+    monkeypatch.setattr(streamlit_app, "ask", Mock(return_value=result))
+
+    submitted = streamlit_app._submit_chat_question("How long?", "gemini")
+
+    assert submitted is True
+    assert fake_st.session_state.conversation == [
+        {"question": "How long?", "result": result}
+    ]
+    rerun.assert_called_once_with()
+
+
 def _upload_record(content: bytes = b"file data") -> dict:
     return {
         "file": SimpleNamespace(name="policy.txt"),
