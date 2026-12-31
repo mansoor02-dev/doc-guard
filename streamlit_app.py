@@ -834,6 +834,18 @@ def _render_chat() -> None:
             _render_answer_diagnostics(result)
 
 
+def _submit_chat_question(question: str, provider: str) -> bool:
+    try:
+        result = ask(question, provider)
+    except ApiError as error:
+        st.error(f"Could not get an answer: {error}")
+        return False
+
+    st.session_state.conversation.append({"question": question, "result": result})
+    st.rerun()
+    return True
+
+
 def _inject_styles() -> None:
     st.markdown(
         """
@@ -1148,25 +1160,9 @@ def main() -> None:
         _render_chat()
         question = st.chat_input("Chat regarding document")
         if question:
-            with st.chat_message("user"):
-                st.markdown(question)
             with st.chat_message("assistant"):
                 with st.spinner("Searching documents and preparing an answer…"):
-                    try:
-                        result = ask(question, provider)
-                    except ApiError as error:
-                        st.error(f"Could not get an answer: {error}")
-                        return
-                if result.get("abstained"):
-                    st.info("I couldn’t find enough information in the indexed documents to answer that.")
-                    st.markdown(result["answer"])
-                else:
-                    if result.get("conflict"):
-                        st.warning("Conflicting information was found across the cited documents.")
-                    st.markdown(result["answer"])
-                _render_citations(result.get("citations", []))
-                _render_answer_diagnostics(result)
-            st.session_state.conversation.append({"question": question, "result": result})
+                    _submit_chat_question(question, provider)
 
     with evaluation_tab:
         _render_evaluation()
