@@ -210,7 +210,11 @@ def _evaluate_question(
             break
 
     retrieved_docs = (
-        {passage.document_name for passage in result.retrieved}
+        {
+            passage.document_name
+            for passage in result.retrieved
+            if not passage.is_neighbor
+        }
         if result
         else set()
     )

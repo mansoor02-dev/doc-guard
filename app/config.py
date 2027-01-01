@@ -16,6 +16,9 @@ class Settings(BaseSettings):
         min_length=1,
     )
     vector_min_similarity: float = Field(default=0.35, ge=-1.0, le=1.0)
+    context_max_chars: int = Field(default=6000, ge=0)
+    retrieval_candidate_pool: int = Field(default=20, ge=1)
+    mmr_lambda: float = Field(default=0.7, ge=0.0, le=1.0)
 
     model_config = SettingsConfigDict(
         env_file=".env",

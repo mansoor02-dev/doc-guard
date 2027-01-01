@@ -7,6 +7,8 @@ from uuid import UUID
 from app import db
 from app.config import settings
 from app.ingestion import embed
+from app.retrieval.context import expand_with_neighbors
+from app.retrieval.mmr import select as mmr_select
 
 
 RetrievalMethod = Literal["keyword", "vector", "hybrid"]
@@ -22,6 +24,10 @@ class Passage:
     page: int | None
     text: str
     score: float
+    chunk_index: int | None = None
+    embedding: str | None = None
+    is_neighbor: bool = False
+    neighbor_of: int | None = None
 
 
 def _passages(rows: list[tuple]) -> list[Passage]:
@@ -34,6 +40,8 @@ def _passages(rows: list[tuple]) -> list[Passage]:
             page=row[4],
             text=row[5],
             score=float(row[6]),
+            chunk_index=row[7],
+            embedding=row[8],
         )
         for row in rows
     ]
@@ -44,7 +52,8 @@ def _keyword_search(query: str, limit: int) -> list[Passage]:
         rows = connection.execute(
             """
             SELECT c.id, c.document_id, d.name, d.version, c.page, c.text,
-                   ts_rank_cd(c.tsv, q.query) AS score
+                   ts_rank_cd(c.tsv, q.query) AS score,
+                   c.chunk_index, c.embedding
             FROM chunks AS c
             JOIN documents AS d ON d.id = c.document_id
             CROSS JOIN (
@@ -63,13 +72,20 @@ def _keyword_search(query: str, limit: int) -> list[Passage]:
     return _passages(rows)
 
 
-def _vector_search(query: str, limit: int) -> list[Passage]:
-    vector = "[" + ",".join(str(value) for value in embed([query])[0]) + "]"
+def _vector_search(
+    query: str,
+    limit: int,
+    query_vector: list[float] | None = None,
+) -> list[Passage]:
+    if query_vector is None:
+        query_vector = embed([query])[0]
+    vector = "[" + ",".join(str(value) for value in query_vector) + "]"
     with db.pool.connection() as connection:
         rows = connection.execute(
             """
             SELECT c.id, c.document_id, d.name, d.version, c.page, c.text,
-                   1 - (c.embedding <=> %s::vector) AS score
+                   1 - (c.embedding <=> %s::vector) AS score,
+                   c.chunk_index, c.embedding
             FROM chunks AS c
             JOIN documents AS d ON d.id = c.document_id
             ORDER BY c.embedding <=> %s::vector, c.id
@@ -105,10 +121,21 @@ def _reciprocal_rank_fusion(
         score_by_id,
         key=lambda chunk_id: (-score_by_id[chunk_id], chunk_id),
     )
-    return [
-        replace(passage_by_id[chunk_id], score=score_by_id[chunk_id])
-        for chunk_id in ordered_ids[:limit]
-    ]
+    fused_passages: list[Passage] = []
+    seen_text_by_document: set[tuple[UUID, str]] = set()
+    for chunk_id in ordered_ids:
+        passage = replace(
+            passage_by_id[chunk_id],
+            score=score_by_id[chunk_id],
+        )
+        text_key = (passage.document_id, passage.text)
+        if text_key in seen_text_by_document:
+            continue
+        seen_text_by_document.add(text_key)
+        fused_passages.append(passage)
+        if len(fused_passages) == limit:
+            break
+    return fused_passages
 
 
 def search(
@@ -127,12 +154,21 @@ def search(
     if method == "vector":
         return _accepted_vector_results(_vector_search(normalized_query, limit))
     if method == "hybrid":
-        keyword_results = _keyword_search(normalized_query, limit)
+        candidate_limit = max(settings.retrieval_candidate_pool, limit)
+        query_vector = embed([normalized_query])[0]
+        keyword_results = _keyword_search(normalized_query, candidate_limit)
         vector_results = _accepted_vector_results(
-            _vector_search(normalized_query, limit)
+            _vector_search(normalized_query, candidate_limit, query_vector)
         )
-        return _reciprocal_rank_fusion(
+        fused_results = _reciprocal_rank_fusion(
             [keyword_results, vector_results],
-            limit,
+            candidate_limit,
         )
+        selected = mmr_select(
+            query_vector,
+            fused_results,
+            limit,
+            settings.mmr_lambda,
+        )
+        return expand_with_neighbors(selected)
     raise ValueError(f"Unknown retrieval method: {method}")
