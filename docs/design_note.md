@@ -40,6 +40,11 @@ no conflict. If retrieval returns no passages, the service abstains without an
 LLM call; otherwise the model may abstain when the passages do not answer the
 question.
 
+The `/ask` request validates questions at 1 to 4000 characters and `top_k` at
+1 to 20 passages. Provider selection can override the configured default.
+Without retrieved evidence, the answer service does not construct or call an
+LLM provider.
+
 ## Deferred scope and limits
 
 The MVP deliberately cuts scanned-image OCR, document-specific search filters,

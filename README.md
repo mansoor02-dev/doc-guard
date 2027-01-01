@@ -66,6 +66,10 @@ Gemini or OpenRouter API key for answer generation.
    `sql/schema.sql`. The API is at `http://localhost:8000`; API docs are at
    `http://localhost:8000/docs`.
 
+On Windows, `python docguard_local.py` can create `.env` from `.env.example`,
+start PostgreSQL, run `uv sync`, and open separate terminal tabs for the API,
+worker, and Streamlit UI. It requires Docker, `uv`, and Windows Terminal or
+PowerShell.
 
 Open `http://localhost:8501`. It connects to `http://localhost:8000` by
 default; set `DOCGUARD_API_URL` if the API runs at another URL.

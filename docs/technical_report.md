@@ -2,160 +2,153 @@
 
 ## Scope
 
-This report compares the complete repository against `project_doc/Mansoor_Abid_Intern_Project.docx`. It is based on source, configuration, tests, corpus, and question labels.
-
-The currently running `eval/run_eval.py` process was not used to assess progress. `eval/results.json` and `docs/evaluation_report.md` were excluded from the evaluation of remaining work.
+This report compares the repository with
+`project_doc/Mansoor_Abid_Intern_Project.docx` using the source, configuration,
+tests, corpus, labelled questions, and checked-in evaluation results.
 
 ## Executive Summary
 
-DocGuard has implemented a substantial MVP. The repository contains a FastAPI API, PostgreSQL/pgvector ingestion and search, background workers with leases and retries, three retrieval methods, server-sent ingestion progress, Gemini and OpenRouter providers, citation and refusal validation, a Streamlit UI, synthetic evaluation tooling, and tests that do not call a real LLM.
+DocGuard implements the core MVP: FastAPI document ingestion and questions,
+PostgreSQL/pgvector storage, background jobs with leases and retries, three
+retrieval methods, server-sent ingestion progress, Gemini and OpenRouter
+providers, code-level answer validation, a Streamlit UI, and synthetic
+evaluation tooling.
 
-The remaining core project work is principally verification and consistency: the live evaluation is not yet treated as a completed deliverable here, the documented chunking constants differ from implementation constants, and the report/deployment/demo evidence should be finalized. Stretch work such as reranking and GitHub Actions CI is not present, but is not required before the core is complete.
+The checked-in evaluation run contains 34 questions across keyword, vector,
+and hybrid retrieval. Vector ranked first under the runner's selection rule.
+Remaining work is primarily product hardening and review evidence: semantic
+conflict validation, independent scale evidence, live-demo evidence, and
+optional reranking or GitHub Actions.
 
 ## Specification Coverage
 
 | Project requirement | Status | Evidence and assessment |
 | --- | --- | --- |
 | PDF, Markdown, and TXT ingestion | Implemented | `app/api/documents.py`, `app/ingestion/pipeline.py` |
-| Asynchronous upload with job ID | Implemented | Upload returns HTTP 202 and a UUID job ID |
+| Asynchronous upload with job ID | Implemented | Upload returns HTTP 202 and a job UUID |
 | Server-Sent Events progress | Implemented | `/jobs/{job_id}/events` streams stages and terminal errors |
-| Duplicate prevention and re-upload replacement | Implemented | Same-name unchanged content is deduplicated; changed content increments the version and replaces chunks |
-| Document deletion removes searchable content | Implemented | Chunk rows are deleted by document cascade; running and queued jobs for the filename are failed |
+| Duplicate prevention and re-upload replacement | Implemented | Unchanged content for the same filename is deduplicated; changed content increments the version and replaces chunks |
+| Document deletion removes searchable content | Implemented | Chunk rows are deleted by document cascade; queued and running jobs for the filename are failed |
 | Keyword, vector, and hybrid retrieval | Implemented | PostgreSQL full-text search, pgvector cosine search, and reciprocal-rank fusion |
-| Citation metadata and code validation | Implemented | Answers can return only passage IDs present in the retrieved evidence; API returns document, version, page, and passage text |
-| Refusal when evidence is absent | Implemented | Answering abstains before provider creation or an LLM call |
-| Conflict detection and dual-document citations | Partially implemented | The provider may mark conflict, and code requires citations from at least two documents; it does not independently determine that the passages describe the same group or semantically conflict |
-| Prompt-injection resistance | Implemented at application level | A protected system prompt and evidence JSON are used, and document text is explicitly treated as untrusted data |
-| 8-10 document evaluation corpus | Implemented with expansion | 17 Markdown corpus documents are present, exceeding the minimum/suggested 8-10 scope |
+| Citation metadata and code validation | Implemented | Answers can cite only retrieved passage IDs; API returns document, version, page, and passage text |
+| Refusal when evidence is absent | Implemented | The answering service abstains before provider creation or an LLM call |
+| Conflict detection and dual-document citations | Implemented with semantic limitation | Code requires conflicts to cite at least two documents; substantive conflict classification remains model-dependent |
+| Prompt-injection resistance | Implemented at application level | Evidence is explicitly treated as untrusted and the system prompt prohibits following instructions in passages |
+| 8-10 document evaluation corpus | Implemented with expansion | 17 Markdown corpus documents are present |
 | At least 30 labelled questions | Implemented | `eval/questions.jsonl` contains 34 questions across direct, multi-document, conflict, prompt-injection, table, and unanswerable categories |
-| One-command, multi-method evaluation | Implemented | `eval/run_eval.py` runs all three methods and writes metrics and report output |
+| One-command, multi-method evaluation | Implemented | `eval/run_eval.py` runs all three methods and writes JSON and Markdown reports |
 | Required evaluation metrics | Implemented in runner | Hit@5, citation correctness, correct refusal rate, p50/p95 latency, and tokens per question |
-| Method comparison and selection | Implemented | A deterministic order is used: citation correctness, refusal rate, Hit@5, then p95 latency |
-| Five-case failure analysis | Mechanism present; live report excluded | The report builder extracts five winner-method cases, but the actual live outcome is not assessed here |
+| Method comparison and selection | Implemented | Selection uses citation correctness, refusal rate, Hit@5, p95 latency, then method order |
+| Five-case failure analysis | Implemented | The report builder presents winner-method failures found in the run |
 | Docker Compose startup | Implemented | PostgreSQL, API, worker, and Streamlit services are defined |
-| Tests without a real LLM | Implemented | Five focused test modules mock providers, database behavior, retrieval, and ingestion |
+| Tests without a real LLM | Implemented | Test modules mock providers and database behavior and cover ingestion, retrieval, answers, evaluation, API, and UI |
 | README setup and behavior notes | Implemented | `README.md` documents setup, architecture, limits, and trade-offs |
 | Design note | Implemented | `docs/design_note.md` covers chunking, retrieval, deferred scope, and 100,000-document pressures |
-| `.env.example` and secret hygiene | Implemented | Environment template is present and `.env` is ignored |
-| Live demo | UI is ready; demo evidence is not present | The Streamlit UI supports upload, progress, delete, provider selection, questions, refusals, conflicts, and citations |
+| `.env.example` and secret hygiene | Implemented | `.env.example` is present and `.env` is excluded from source |
+| Live demo | UI implemented; evidence not recorded | The Streamlit UI supports upload, progress, deletion, provider selection, questions, refusals, conflicts, and citations |
 | GitHub Actions evaluation gate | Not implemented | No workflow files are present |
-| Reranker stretch goal | Not implemented | No reranker is present; it remains optional stretch work |
+| Reranker stretch goal | Not implemented | No reranker is present |
 
 ## Completed Implementation
 
 ### Ingestion
 
-- Upload validation supports PDF, Markdown, and TXT files and a 10 MB limit.
-- Supported text is queued in PostgreSQL before the background worker processes it.
+- Upload validation supports PDF, Markdown, and TXT files and a 10 MiB limit.
+- Supported content is queued in PostgreSQL before a background worker processes
+  it.
 - PDF parsing uses layout extraction; Markdown and TXT use strict UTF-8 decoding.
-- The worker uses an embedding model loaded once, stage updates, lease renewal, lease ownership checks, lease expiry recovery, and three retry attempts.
-- Content is parsed, chunked, embedded, and transactionally replaced for changed versions.
+- The worker loads one embedding model per process and uses stage updates,
+  renewable leases, lease ownership checks, lease-expiry recovery, and three
+  retry attempts.
+- Content is split into 512-character chunks with 100-character overlap,
+  embedded, and transactionally replaced for changed versions.
 - Re-upload of identical content under the same filename is skipped.
-- Identical content under a different filename is rejected at upload to prevent duplicate corpus content.
-- Deleted documents are removed with cascading chunk deletion, while active jobs for the document name are failed.
+- Identical content under a different filename is rejected at upload.
+- Document deletion cascades to chunks and fails queued or running jobs for
+  that filename.
 
 ### Retrieval and Answering
 
 - PostgreSQL English full-text search supports keyword retrieval.
-- pgvector stores normalized 384-dimensional vectors and uses cosine distance for vector retrieval.
-- Hybrid retrieval applies reciprocal rank fusion to the keyword and vector result lists.
-- Vector results in hybrid and vector modes are filtered by `VECTOR_MIN_SIMILARITY`.
-- Providers receive only a system prompt and JSON-encoded retrieved evidence.
-- The answer validator rejects malformed JSON, unknown citation IDs, duplicate citations, inconsistent abstentions, citations absent from retrieved passages, and conflicts not supported by at least two documents.
-- Missing evidence abstains without provider construction or an LLM call.
-- Rate-limit, timeout, malformed-response, and provider connection failures are mapped to typed application errors and HTTP 503/504/502 responses.
+- pgvector stores normalized 384-dimensional vectors and uses cosine distance.
+- Hybrid retrieval applies reciprocal rank fusion to keyword and vector lists.
+- Vector results are filtered with `VECTOR_MIN_SIMILARITY`, which defaults to
+  `0.35`, in vector and hybrid modes.
+- `/ask` accepts questions of 1 to 4000 characters and `top_k` values of 1 to
+  20; it defaults to hybrid retrieval and five passages.
+- Providers receive a system prompt and JSON-encoded retrieved evidence.
+- The answer validator rejects malformed JSON, unknown or duplicate citations,
+  inconsistent abstentions, citations absent from retrieved passages, and
+  conflicts without citations from at least two documents.
+- Missing evidence abstains without constructing or calling an LLM provider.
+- Provider rate limits, timeouts, malformed responses, and connection failures
+  map to application errors and HTTP 502, 503, or 504 responses.
 
 ### Evaluation
 
-- The corpus covers current and superseded policy variants, contradictions, multi-document questions, unanswerable questions, and prompt-injection text.
-- The question set contains 34 records, including at least four marked conflict cases.
-- The evaluation runner indexes the corpus without real provider calls until the answer phase, measures each retrieval method, and writes results incrementally.
-- Tests cover the evaluation question count, conflict labels, metric selection, provider behavior, retrieval behavior, ingestion, API validation, and deletion.
+- The corpus contains 17 Markdown documents, including policy variants,
+  contradictions, multi-document cases, unanswerable cases, and prompt-injection
+  text.
+- The question set contains 34 records.
+- The evaluation runner indexes the corpus in an isolated evaluation schema,
+  evaluates keyword, vector, and hybrid retrieval, and writes
+  `eval/results.json` and `docs/evaluation_report.md`.
+- The checked-in report records Gemini `gemini-2.5-flash` as the provider/model
+  and vector as the winner under the configured selection rule.
+- Hit@5 is defined in the runner as at least one expected document being
+  retrieved. All-expected-docs Hit@5 is reported separately.
 
 ## Remaining and Verification Work
 
-### Core consistency item: chunk size documentation
+### Conflict validation
 
-The implementation defaults to a `512`-character chunk size and `100`-character overlap in `app/ingestion/pipeline.py`.
-
-`README.md`, `docs/design_note.md`, and the runtime behavior described in them state a `1000`-character target and `200`-character overlap.
-
-The code and documentation must be reconciled. Until that is decided, a reader cannot reliably infer the production chunking behavior from all repository documentation.
-
-### Live evaluation deliverable
-
-The evaluation runner and question/corpus scaffolding are complete, but no live-score conclusion is made in this report because the evaluation process was still running and its report and result files were excluded.
-
-Before final sign-off, the final run should confirm:
-
-1. All 34 questions are evaluated for keyword, vector, and hybrid retrieval.
-2. The report contains a real method comparison and a non-synthetic winner.
-3. The five-case section contains representative failures or a clear statement that fewer than five failures occurred.
-4. Provider, model, latency, token, and error data match the completed run.
-5. The chosen winner is still defensible under the stated selection rule.
-
-### Conflict validation can be stronger
-
-The current conflict check proves that a result marked as conflict cites at least two documents. It does not independently verify:
-
-- that both passages answer the same question;
-- that they refer to the same population or policy scope; or
-- whether the conflict is substantive or a legitimate exception.
-
-The provider prompt expresses this rule, but semantic conflict correctness remains model-dependent. This is a central answer-correctness risk and should be treated as an evaluation and prompt-quality concern.
-
-### Evaluation metric precision
-
-The current Hit@5 metric is an intersection between retrieved documents and expected documents, while citation correctness requires an exact expected-citation-document set for answerable questions and abstention for unanswerable questions.
-
-This is clearly differentiated and useful, but the final report should explicitly define that Hit@5 is at least one expected document. The builder currently fills the five-case section with additional passing records if fewer than five actual failures exist; the report should avoid presenting a passed hard case as a failure analysis unless fewer than five failures are available and this is disclosed.
+Code ensures that a conflict cites at least two distinct document IDs. It does
+not independently verify that both passages answer the same question, refer to
+the same population or policy scope, or represent a substantive conflict. This
+is model-dependent and should remain subject to evaluation.
 
 ### Lease and versioning edge cases
 
-The implementation includes strong job ownership checks, but re-uploading the same filename creates independent jobs and there is no global completion ordering. If overlapping jobs are processed by multiple workers or an old job finishes late, an older version can replace a newer version.
+Re-uploading the same filename creates independent jobs. If overlapping jobs
+finish out of order, an older queued version can finish after a newer version.
+The default Compose configuration starts one worker, so this is not exercised
+through worker replicas in the supplied deployment. A serialized revision or
+filename-order mechanism would be needed for a stronger guarantee.
 
-The Compose stack currently starts one worker, so this is not active in the default deployment. It becomes relevant if worker replicas or concurrent recovery are introduced.
+### Scale and deferred scope
 
-The README and design note describe this limitation; a production implementation would need filename-ordered or revision-based job serialization.
+The repository does not implement scanned-PDF OCR, document-specific search
+filters, user or tenant isolation, retained historical versions, paginated
+document listing, reranking, or multi-worker deployment configuration.
+The job queue is a PostgreSQL table, and job payload bytes are stored with each
+row. The document list is not paginated.
 
-### Scope explicitly deferred
+No measured capacity, latency, or throughput claim is made for 100,000
+documents. Document size, chunk count, hardware, query load, index maintenance,
+and result quality would determine practical limits.
 
-The repository does not implement document-specific search filters, user/tenant isolation, retained historical versions, paginated document listing, OCR for scanned PDFs, or multi-worker ingestion. These were not required as core MVP behavior and are disclosed in the README/design note.
+### Delivery evidence
 
-Deletion of a document also does not retain historical versions; this matches the stated MVP cut.
-
-### Stretch items
-
-- Add reranking only after implementing a baseline, because it requires a measured latency and answer-quality comparison.
-- Add GitHub Actions only after the evaluation is stable and has a controlled API-key/provider setup.
-- Add a scripted 15-minute demo and a concise demo checklist if one is required as review evidence.
-
-## Test and Validation Assessment
-
-The test suite is focused and appropriately avoids live LLM calls. It covers the major boundaries: upload validation, duplicate handling, version replacement, lease deletion ownership, retrieval modes and thresholds, citation/abstention/conflict validation, provider error mapping, and evaluation labels/report selection.
-
-No test run was performed as part of this status analysis. The live evaluation was intentionally not started or interrupted, and no source or evaluation files were changed.
+- No workflow files provide GitHub Actions evaluation gating.
+- No reranker is implemented.
+- The repository contains no recorded live-demo output.
+- The test suite avoids live LLM calls, but this report does not claim that a
+  full test-suite pass or deployment smoke test was observed.
 
 ## Principal Risks
 
-1. **Evaluation is not yet complete from a verified-report perspective.** The final measured scores, winner, and five failure cases are unavailable to this analysis.
-2. **Semantic conflict detection is partly LLM-dependent.** Code prevents some malformed conflict outputs but cannot independently prove a real conflict.
-3. **Chunking documentation is inconsistent with code.** This affects reproducibility, benchmark interpretation, and page-passage design.
-4. **Global search and no tenant isolation** make the current service unsuitable for tenant-separated production use.
-5. **Version completion ordering is not guaranteed** under concurrent workers or overlapping recoveries.
-6. **No production evidence of measured scale** exists at 100,000 documents; the design note correctly marks capacity claims as deferred.
+1. Global retrieval and the absence of tenant isolation prevent tenant-separated
+   production use.
+2. Semantic conflict detection remains partly LLM-dependent.
+3. Concurrent re-uploads do not provide a global completion-order guarantee.
+4. No production scale benchmark supports capacity or latency targets.
+5. The checked-in evaluation report reflects a synthetic corpus and provider
+   run, not a production workload.
 
 ## Final Readiness Assessment
 
 **Core implementation:** substantially complete.
 
-**Current missing or unresolved items:**
-
-- reconcile the chunk-size constants and documentation;
-- complete and verify the active evaluation run, including five meaningful failure cases;
-- strengthen independent conflict semantics or document their model-dependent limitation;
-- clarify the exact Hit@5 definition in the final report;
-- provide explicit live-demo evidence;
-- optionally add CI and reranking as stretch deliverables.
-
-No source changes or fixes were made during this analysis.
+**Before final sign-off:** verify the test suite, record live deployment and
+demo evidence, and decide whether stronger conflict semantics are required.
+CI evaluation and reranking are optional stretch work.
