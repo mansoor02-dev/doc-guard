@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     context_max_chars: int = Field(default=6000, ge=0)
     retrieval_candidate_pool: int = Field(default=20, ge=1)
     mmr_lambda: float = Field(default=0.7, ge=0.0, le=1.0)
+    max_upload_file_size: float = Field(default=10, ge=0.0, le=10) 
 
     model_config = SettingsConfigDict(
         env_file=".env",

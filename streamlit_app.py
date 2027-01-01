@@ -13,6 +13,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+from app.config import settings
 
 import streamlit as st
 
@@ -1011,6 +1012,7 @@ def main() -> None:
             label_visibility="collapsed",
             key=f"upload_{st.session_state.upload_key}",
             accept_multiple_files=True,
+            max_upload_size=settings.max_upload_file_size
         )
         if st.button("Upload document +", use_container_width=True, type="primary"):
             if not uploaded_file:

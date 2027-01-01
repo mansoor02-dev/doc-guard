@@ -122,6 +122,35 @@ def test_counts_multiple_passages_and_citations_from_one_document(
     assert result.cited_document_count == 1
 
 
+def test_neighbor_passage_can_be_cited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    selected = _passage(
+        10,
+        "00000000-0000-0000-0000-000000000001",
+        "policy.md",
+    )
+    neighbor = replace(
+        _passage(
+            11,
+            "00000000-0000-0000-0000-000000000001",
+            "policy.md",
+        ),
+        is_neighbor=True,
+        neighbor_of=10,
+    )
+    monkeypatch.setattr(service, "search", Mock(return_value=[selected, neighbor]))
+    _patch_provider(
+        monkeypatch,
+        '{"answer":"supported","citation_ids":[11],"conflict":false,'
+        '"abstained":false}',
+    )
+
+    result = service.answer_question("question", provider="gemini")
+
+    assert result.citations == [neighbor]
+
+
 def test_answer_reports_retrieval_generation_and_total_times(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

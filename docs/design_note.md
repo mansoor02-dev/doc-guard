@@ -45,6 +45,25 @@ The `/ask` request validates questions at 1 to 4000 characters and `top_k` at
 Without retrieved evidence, the answer service does not construct or call an
 LLM provider.
 
+### Hybrid retrieval pipeline
+
+Hybrid retrieval keeps the existing keyword and vector searches independent:
+keyword ranks use PostgreSQL full-text scores, vector ranks use cosine similarity,
+and vector results remain filtered by `VECTOR_MIN_SIMILARITY`. It queries a
+candidate pool for both methods, fuses ranks with reciprocal rank fusion (RRF),
+and then applies MMR to the fused passages for the requested top-k. MMR uses
+query cosine relevance and candidate diversity, controlled by `MMR_LAMBDA`
+(default `0.7`). After selection, immediate neighbouring chunks are added for
+context. They are returned with their own passage IDs and may be cited; evaluation
+hits exclude neighbours and measure only MMR-selected passages.
+
+New settings are `RETRIEVAL_CANDIDATE_POOL` (default `20`),
+`MMR_LAMBDA` (default `0.7`), and `CONTEXT_MAX_CHARS` (default `6000`).
+Neighbour expansion is bounded by this character budget and is skipped without
+chunk metadata. Limitations include fixed chunk boundaries, whole-neighbour
+fits only, no neighbour-aware ranking, and no guarantee that expanded context
+changes answer quality or that a neighbour exists for every selected passage.
+
 ## Deferred scope and limits
 
 The MVP deliberately cuts scanned-image OCR, document-specific search filters,
